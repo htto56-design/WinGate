@@ -211,7 +211,7 @@ export function DirectWhitelistCard() {
           ]}/>
           {settings.bypassEdge && isTauriRuntime() && <div className="text-xs space-y-1">
             <button type="button" className="text-accent underline" onClick={() => void api.openEdgeIpCheck().catch(e => setRouteMessage(String(e)))}>用我正在使用的 Edge 查 IP</button>
-            <p className="text-ink-secondary">新标签页中的 ip= 是网站看到的地址，loc= 是国家或地区代码。</p>
+            <p className="text-ink-secondary">在 IPPure 查看「My IP」和位置。WinGate 留在托盘时持续分流，彻底退出会恢复原代理。</p>
           </div>}
         </>}
         {routeMessage && <p role="status" className="text-xs text-ink-secondary">{routeMessage}</p>}

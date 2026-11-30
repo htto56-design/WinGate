@@ -549,7 +549,7 @@ pub fn open_edge_ip_check() -> Result<(), String> {
     // Explorer opens a tab using the signed-in desktop user's normal Edge session.
     let windows = std::env::var_os("SystemRoot").ok_or("无法定位 Windows")?;
     std::process::Command::new(std::path::PathBuf::from(windows).join("explorer.exe"))
-        .arg("microsoft-edge:https://www.cloudflare.com/cdn-cgi/trace")
+        .arg("microsoft-edge:https://ippure.com/")
         .spawn().map_err(|e| format!("无法打开 Edge：{e}"))?;
     Ok(())
 }

@@ -108,6 +108,16 @@ struct ActiveExternalTakeoverContext {
     dns_port: u16,
 }
 
+// An absent key is a saved list from before auto-resume existed. An empty key is an explicit stop.
+fn app_resume_port(saved: Option<&str>, current: Option<u16>) -> Option<u16> {
+    let current = current?;
+    match saved {
+        None => Some(current),
+        Some(port) if port.parse::<u16>().ok() == Some(current) => Some(current),
+        _ => None,
+    }
+}
+
 const RESUME_APP_ROUTES: &str = "resume_app_routes";
 const DIRECT_BACKUP_KEY: &str = "direct_connection_backup";
 const DIRECT_ONLY: u32 = 1; // WinINet PROXY_TYPE_DIRECT
@@ -789,12 +799,20 @@ impl AppState {
 
     pub async fn resume_app_routes(&self) -> Result<bool> {
         let _guard = self.op_lock.lock().await;
-        let previous = self.db.get_meta_value(RESUME_APP_ROUTES)?.and_then(|p| p.parse::<u16>().ok());
-        if previous.is_none() || *self.enabled.lock().unwrap() || self.direct_backup()?.is_some()
-            || !self.settings.lock().unwrap().direct_app_whitelist_enabled { return Ok(false); }
+        let previous = self.db.get_meta_value(RESUME_APP_ROUTES)?;
+        if *self.enabled.lock().unwrap() || self.direct_backup()?.is_some() { return Ok(false); }
+        let settings = self.settings.lock().unwrap().clone();
+        if collect_direct_whitelist_processes(settings.direct_app_whitelist_enabled,
+            settings.bypass_wechat, settings.bypass_qq, settings.bypass_edge,
+            &settings.custom_direct_processes).is_empty() { return Ok(false); }
+        // A fresh install has preset defaults too. Only migrate a list already saved on disk.
+        if previous.is_none() && self.db.get_meta_value("bypass_edge")?.is_none() { return Ok(false); }
         let proxy = sysproxy::read_system_proxy()?;
-        if !proxy.enabled || sysproxy::local_proxy_port(&proxy.server) != previous { return Ok(false); }
-        self.start_takeover_locked(Some("external_port".into()), previous, Some("auto".into()), true).await?;
+        let current = proxy.enabled.then(|| sysproxy::local_proxy_port(&proxy.server)).flatten();
+        let Some(port) = app_resume_port(previous.as_deref(), current) else { return Ok(false); };
+        self.start_takeover_locked(Some("external_port".into()), Some(port), Some("auto".into()), true).await?;
+        self.db.set_meta_value(RESUME_APP_ROUTES, &port.to_string())?;
+        self.append_log(&format!("已恢复软件直连名单：Windows 入口 {}，原代理端口 {port}", self.active_mixed_port()));
         Ok(true)
     }
 
@@ -1427,6 +1445,15 @@ mod tests {
         assert_eq!(current.get(), DIRECT_ONLY);
         drop(state);
         std::fs::remove_dir_all(paths.data_dir).unwrap();
+    }
+
+    #[test]
+    fn saved_list_discovers_local_proxy_but_respects_stop_or_changed_upstream() {
+        assert_eq!(app_resume_port(None, Some(10808)), Some(10808));
+        assert_eq!(app_resume_port(Some(""), Some(10808)), None);
+        assert_eq!(app_resume_port(Some("7890"), Some(10808)), None);
+        assert_eq!(app_resume_port(Some("10808"), Some(10808)), Some(10808));
+        assert_eq!(app_resume_port(None, None), None);
     }
 
     #[test]
