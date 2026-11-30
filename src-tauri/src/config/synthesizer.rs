@@ -1,0 +1,1111 @@
+use std::collections::HashSet;
+use std::path::Path;
+use std::process::Command;
+
+use anyhow::{anyhow, Context, Result};
+use serde_yaml::{Mapping, Value};
+
+use crate::config::parser::{format_protocol_badge, infer_region};
+use crate::models::{GatewayMode, PersonalRule, ProxyNode, SceneBinding};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub const AUTO_FASTEST_GROUP: &str = "自动选最快";
+pub const SCENE_DAILY_GROUP: &str = "日常海外网页";
+pub const SCENE_STREAMING_GROUP: &str = "流媒体看剧";
+pub const SCENE_GAMING_GROUP: &str = "游戏联机";
+pub const SCENE_AI_GROUP: &str = "AI 与办公工具";
+
+/// 微信 Windows 全系列进程名（覆盖经典版、微信 4.0 新架构 Weixin.exe、小程序及内置浏览器）
+pub const WECHAT_DIRECT_PROCESSES: &[&str] = &[
+    "WeChat.exe",
+    "Weixin.exe",
+    "WeChatAppEx.exe",
+    "WeChatPlayer.exe",
+    "WeChatUtility.exe",
+    "WeChatBrowser.exe",
+    "WeChatOCR.exe",
+];
+
+/// QQ / TIM Windows 全系列进程名（覆盖经典 QQ、QQNT、安全登录与 TIM）
+pub const QQ_DIRECT_PROCESSES: &[&str] = &[
+    "QQ.exe",
+    "QQNT.exe",
+    "QQScLauncher.exe",
+    "QQProtect.exe",
+    "TIM.exe",
+    "QQUrlMgr.exe",
+];
+
+const WECHAT_DIRECT_DOMAINS: &[&str] = &[
+    "+.weixin.qq.com",
+    "+.wx.qq.com",
+    "+.wechat.com",
+    "+.servicewechat.com",
+    "+.weixinbridge.com",
+    "+.tenpay.com",
+    "+.qpic.cn",
+    "+.qlogo.cn",
+];
+
+const QQ_DIRECT_DOMAINS: &[&str] = &[
+    "+.qq.com",
+    "+.gtimg.cn",
+    "+.gtimg.com",
+    "+.idqqimg.com",
+    "+.qpic.cn",
+    "+.qlogo.cn",
+    "+.myapp.com",
+    "localhost.ptlogin2.qq.com",
+];
+
+/// 规范化自定义进程名，仅保留合法的文件名片段，防止规则注入
+pub fn sanitize_process_name(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    let base = trimmed
+        .rsplit(|c| c == '\\' || c == '/')
+        .next()
+        .unwrap_or("")
+        .trim();
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !matches!(c, ',' | '\r' | '\n' | '\t' | ';' | '|'))
+        .take(80)
+        .collect();
+    cleaned.trim().to_string()
+}
+
+/// 根据设置汇总所有需要强制走本地宽带直连的进程名列表（不走任何代理）
+pub fn collect_direct_whitelist_processes(
+    enabled: bool,
+    bypass_wechat: bool,
+    bypass_qq: bool,
+    custom: &[String],
+) -> Vec<String> {
+    if !enabled {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let mut push_unique = |name: &str| {
+        let clean = sanitize_process_name(name);
+        if clean.is_empty() {
+            return;
+        }
+        let lower = clean.to_lowercase();
+        if seen.insert(lower) {
+            out.push(clean);
+        }
+    };
+
+    if bypass_wechat {
+        for p in WECHAT_DIRECT_PROCESSES {
+            push_unique(p);
+        }
+    }
+    if bypass_qq {
+        for p in QQ_DIRECT_PROCESSES {
+            push_unique(p);
+        }
+    }
+    for p in custom {
+        push_unique(p);
+    }
+    out
+}
+
+/// 合成运行期配置所需的控制平面参数
+#[derive(Debug, Clone)]
+pub struct SynthesisParams {
+    pub mixed_port: u16,
+    pub mode: GatewayMode,
+    pub controller_port: u16,
+    pub controller_secret: String,
+    pub personal_rules: Vec<PersonalRule>,
+    pub force_tun: bool,
+    pub physical_interface: Option<String>,
+    pub dns_port: u16,
+    /// 强制不走代理、始终直连本地网卡的应用进程白名单
+    pub direct_whitelist_processes: Vec<String>,
+    /// 强接管虚拟网卡下是否对微信核心域名放行国内 DNS 解析
+    pub bypass_wechat_dns: bool,
+    /// 强接管虚拟网卡下是否对 QQ 核心域名放行国内 DNS 解析
+    pub bypass_qq_dns: bool,
+}
+
+/// 强制接管本机已有代理端口（如 v2rayN 10808）的虚拟网卡合成参数
+#[derive(Debug, Clone)]
+pub struct ForcePortTakeoverParams {
+    pub target_port: u16,
+    /// "socks5" 或 "http"
+    pub target_protocol: String,
+    pub owner_process_name: Option<String>,
+    pub physical_interface: Option<String>,
+    pub mixed_port: u16,
+    pub controller_port: u16,
+    pub controller_secret: String,
+    pub dns_port: u16,
+    /// 强制不走代理、始终直连本地网卡的应用进程白名单
+    pub direct_whitelist_processes: Vec<String>,
+    /// 强接管虚拟网卡下是否对微信核心域名放行国内 DNS 解析
+    pub bypass_wechat_dns: bool,
+    /// 强接管虚拟网卡下是否对 QQ 核心域名放行国内 DNS 解析
+    pub bypass_qq_dns: bool,
+}
+
+/// 三层合成完成后提取的视图元数据
+#[derive(Debug, Clone)]
+pub struct SynthesizedMeta {
+    pub primary_group: String,
+    pub scenes: Vec<SceneBinding>,
+    pub nodes: Vec<ProxyNode>,
+}
+
+/// 确保运行目录中具备随包分发的 geoip/geosite/country.mmdb 与官方签名 wintun.dll
+pub fn ensure_geo_files(resources_dir: &Path, runtime_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(runtime_dir)
+        .with_context(|| format!("创建核心运行目录失败: {}", runtime_dir.display()))?;
+
+    for filename in ["country.mmdb", "geoip.dat", "geosite.dat", "wintun.dll"] {
+        let src = resources_dir.join(filename);
+        let dst = runtime_dir.join(filename);
+        if src.exists() && !dst.exists() {
+            std::fs::copy(&src, &dst)
+                .with_context(|| format!("复制运行组件 {} 失败", filename))?;
+        }
+    }
+    Ok(())
+}
+
+/// 执行三层无损配置合成：
+/// - Layer 1: 读取用户原始订阅 YAML（只读，永不原地覆写）
+/// - Layer 2: 注入用户的“网站打不开一键修复”个人直连/加速规则
+/// - Layer 3: 注入单设备分流规则、场景分组与网关必需控制字段
+pub fn synthesize_runtime_yaml(
+    raw_subscription_yaml: Option<&str>,
+    params: &SynthesisParams,
+    has_geosite: bool,
+) -> Result<(String, SynthesizedMeta)> {
+    let mut root: Mapping = match raw_subscription_yaml {
+        Some(raw) if !raw.trim().is_empty() => {
+            let parsed: Value = serde_yaml::from_str(raw)
+                .map_err(|_| anyhow!("订阅配置格式无法解析，已保留原可用配置"))?;
+            parsed
+                .as_mapping()
+                .cloned()
+                .ok_or_else(|| anyhow!("订阅配置结构无效，已保留原可用配置"))?
+        }
+        _ => Mapping::new(),
+    };
+
+    // 1. 提取 Layer 1 的真实代理节点列表
+    let mut nodes: Vec<ProxyNode> = Vec::new();
+    let mut proxy_names: Vec<String> = Vec::new();
+    if let Some(seq) = root
+        .get(Value::String("proxies".into()))
+        .and_then(|v| v.as_sequence())
+    {
+        for item in seq {
+            if let Some(m) = item.as_mapping() {
+                if let Some(name) = m
+                    .get(Value::String("name".into()))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    let proto_raw = m
+                        .get(Value::String("type".into()))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let (region_code, region_name, flag) = infer_region(name);
+                    proxy_names.push(name.to_string());
+                    nodes.push(ProxyNode {
+                        name: name.to_string(),
+                        protocol: format_protocol_badge(proto_raw),
+                        region_code: region_code.into(),
+                        region_name: region_name.into(),
+                        flag: flag.into(),
+                        latency_ms: None,
+                        tested: false,
+                        alive: true,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. 处理代理分组与四大生活场景绑定（无损保留 Layer 1 已有分组）
+    let mut groups: Vec<Value> = root
+        .get(Value::String("proxy-groups".into()))
+        .and_then(|v| v.as_sequence())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut existing_group_names: HashSet<String> = groups
+        .iter()
+        .filter_map(|g| {
+            g.as_mapping()
+                .and_then(|m| m.get(Value::String("name".into())))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        })
+        .collect();
+
+    // 若存在节点且缺少自动测速组，补充一个轻量“自动选最快”分组
+    if !proxy_names.is_empty() && !existing_group_names.contains(AUTO_FASTEST_GROUP) {
+        let mut auto_group = Mapping::new();
+        auto_group.insert("name".into(), Value::String(AUTO_FASTEST_GROUP.into()));
+        auto_group.insert("type".into(), Value::String("url-test".into()));
+        auto_group.insert(
+            "url".into(),
+            Value::String("http://www.gstatic.com/generate_204".into()),
+        );
+        auto_group.insert("interval".into(), Value::Number(300.into()));
+        auto_group.insert("tolerance".into(), Value::Number(50.into()));
+        auto_group.insert(
+            "proxies".into(),
+            Value::Sequence(proxy_names.iter().cloned().map(Value::String).collect()),
+        );
+        groups.push(Value::Mapping(auto_group));
+        existing_group_names.insert(AUTO_FASTEST_GROUP.into());
+    }
+
+    // 定位主选择分组：优先匹配原始订阅中的第一个 select 分组；没有则创建“日常海外网页”
+    let primary_group = find_matching_select_group(
+        &groups,
+        &["节点选择", "代理", "手动选择", "选择节点", "PROXY", "SELECT", "默认"],
+    )
+    .or_else(|| first_select_group(&groups))
+    .unwrap_or_else(|| {
+        let mut options = Vec::new();
+        if existing_group_names.contains(AUTO_FASTEST_GROUP) {
+            options.push(AUTO_FASTEST_GROUP.to_string());
+        }
+        options.extend(proxy_names.iter().cloned());
+        if options.is_empty() {
+            options.push("DIRECT".to_string());
+        }
+        let g = build_select_group(SCENE_DAILY_GROUP, &options);
+        groups.insert(0, Value::Mapping(g));
+        existing_group_names.insert(SCENE_DAILY_GROUP.into());
+        SCENE_DAILY_GROUP.to_string()
+    });
+
+    // 为四大生活场景绑定对应分组（优先复用原始订阅自带的同类分组，缺失时按需注入轻量分组）
+    let mut injected_scene_rules: Vec<String> = Vec::new();
+    let mut scenes: Vec<SceneBinding> = Vec::new();
+
+    // 场景 1：日常海外网页 -> 绑定主选择分组
+    let daily_opts = extract_group_options(&groups, &primary_group);
+    let daily_selected = daily_opts
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "DIRECT".into());
+    scenes.push(SceneBinding {
+        scene_id: "daily".into(),
+        label: "日常海外网页".into(),
+        description: "浏览海外资讯、搜索与常见网站".into(),
+        group_name: primary_group.clone(),
+        selected: daily_selected,
+        options: daily_opts,
+    });
+
+    if !proxy_names.is_empty() {
+        // 场景 2：流媒体看剧
+        let stream_group = match find_matching_select_group(
+            &groups,
+            &["流媒体", "国外媒体", "视频", "NETFLIX", "YOUTUBE", "DISNEY", "MEDIA", "STREAM"],
+        ) {
+            Some(found) => found,
+            None => {
+                let opts = build_scene_options(&primary_group, &proxy_names, true);
+                if !existing_group_names.contains(SCENE_STREAMING_GROUP) {
+                    groups.push(Value::Mapping(build_select_group(
+                        SCENE_STREAMING_GROUP,
+                        &opts,
+                    )));
+                    existing_group_names.insert(SCENE_STREAMING_GROUP.into());
+                }
+                if has_geosite {
+                    injected_scene_rules
+                        .push(format!("GEOSITE,netflix,{}", SCENE_STREAMING_GROUP));
+                    injected_scene_rules
+                        .push(format!("GEOSITE,youtube,{}", SCENE_STREAMING_GROUP));
+                    injected_scene_rules
+                        .push(format!("GEOSITE,disney,{}", SCENE_STREAMING_GROUP));
+                } else {
+                    injected_scene_rules
+                        .push(format!("DOMAIN-SUFFIX,netflix.com,{}", SCENE_STREAMING_GROUP));
+                    injected_scene_rules
+                        .push(format!("DOMAIN-SUFFIX,youtube.com,{}", SCENE_STREAMING_GROUP));
+                    injected_scene_rules
+                        .push(format!("DOMAIN-SUFFIX,disneyplus.com,{}", SCENE_STREAMING_GROUP));
+                }
+                SCENE_STREAMING_GROUP.to_string()
+            }
+        };
+        let stream_opts = extract_group_options(&groups, &stream_group);
+        scenes.push(SceneBinding {
+            scene_id: "streaming".into(),
+            label: "流媒体看剧".into(),
+            description: "Netflix、YouTube、Disney+ 等高清观影".into(),
+            group_name: stream_group,
+            selected: stream_opts.first().cloned().unwrap_or_default(),
+            options: stream_opts,
+        });
+
+        // 场景 3：游戏联机
+        let gaming_group = match find_matching_select_group(
+            &groups,
+            &["游戏", "GAME", "STEAM", "NINTENDO", "PLAYSTATION", "XBOX"],
+        ) {
+            Some(found) => found,
+            None => {
+                let opts = build_scene_options(&primary_group, &proxy_names, true);
+                if !existing_group_names.contains(SCENE_GAMING_GROUP) {
+                    groups.push(Value::Mapping(build_select_group(
+                        SCENE_GAMING_GROUP,
+                        &opts,
+                    )));
+                    existing_group_names.insert(SCENE_GAMING_GROUP.into());
+                }
+                injected_scene_rules
+                    .push(format!("DOMAIN-SUFFIX,steampowered.com,{}", SCENE_GAMING_GROUP));
+                injected_scene_rules
+                    .push(format!("DOMAIN-SUFFIX,nintendo.net,{}", SCENE_GAMING_GROUP));
+                injected_scene_rules
+                    .push(format!("DOMAIN-SUFFIX,playstation.net,{}", SCENE_GAMING_GROUP));
+                SCENE_GAMING_GROUP.to_string()
+            }
+        };
+        let gaming_opts = extract_group_options(&groups, &gaming_group);
+        scenes.push(SceneBinding {
+            scene_id: "gaming".into(),
+            label: "游戏联机".into(),
+            description: "Switch、PS5、Steam 等低延迟联机".into(),
+            group_name: gaming_group,
+            selected: gaming_opts.first().cloned().unwrap_or_default(),
+            options: gaming_opts,
+        });
+
+        // 场景 4：AI 与办公工具
+        let ai_group = match find_matching_select_group(
+            &groups,
+            &["AI", "OPENAI", "CHATGPT", "CLAUDE", "COPILOT", "办公", "学术"],
+        ) {
+            Some(found) => found,
+            None => {
+                let opts = build_scene_options(&primary_group, &proxy_names, false);
+                if !existing_group_names.contains(SCENE_AI_GROUP) {
+                    groups.push(Value::Mapping(build_select_group(SCENE_AI_GROUP, &opts)));
+                    existing_group_names.insert(SCENE_AI_GROUP.into());
+                }
+                if has_geosite {
+                    injected_scene_rules.push(format!("GEOSITE,openai,{}", SCENE_AI_GROUP));
+                    injected_scene_rules.push(format!("GEOSITE,anthropic,{}", SCENE_AI_GROUP));
+                } else {
+                    injected_scene_rules
+                        .push(format!("DOMAIN-SUFFIX,openai.com,{}", SCENE_AI_GROUP));
+                    injected_scene_rules
+                        .push(format!("DOMAIN-SUFFIX,chatgpt.com,{}", SCENE_AI_GROUP));
+                    injected_scene_rules
+                        .push(format!("DOMAIN-SUFFIX,claude.ai,{}", SCENE_AI_GROUP));
+                }
+                injected_scene_rules
+                    .push(format!("DOMAIN-SUFFIX,github.com,{}", SCENE_AI_GROUP));
+                SCENE_AI_GROUP.to_string()
+            }
+        };
+        let ai_opts = extract_group_options(&groups, &ai_group);
+        scenes.push(SceneBinding {
+            scene_id: "ai_office".into(),
+            label: "AI 与办公工具".into(),
+            description: "ChatGPT、Claude、GitHub 等常用工具".into(),
+            group_name: ai_group,
+            selected: ai_opts.first().cloned().unwrap_or_default(),
+            options: ai_opts,
+        });
+    }
+
+    root.insert(Value::String("proxy-groups".into()), Value::Sequence(groups));
+
+    // 3. 合成三层分流规则（优先级：应用强制直连白名单 > Layer 3 设备专属规则 > Layer 2 个人网站修复规则 > 场景补全规则 > Layer 1 原始订阅规则）
+    let existing_rules: Vec<Value> = root
+        .get(Value::String("rules".into()))
+        .and_then(|v| v.as_sequence())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut final_rules: Vec<Value> = Vec::new();
+
+    // 最高优先级：用户开启的“应用强制本地直连白名单”（例如微信、QQ，绝不走代理）
+    for proc_name in &params.direct_whitelist_processes {
+        let clean = sanitize_process_name(proc_name);
+        if !clean.is_empty() {
+            final_rules.push(Value::String(format!("PROCESS-NAME,{},DIRECT", clean)));
+        }
+    }
+
+    // 关键细节：mihomo 的 `mode: global` 会跳过全部 `rules:`！
+    // 因此当处于全流量强接管（force_tun）或「全部加速 + 应用直连白名单」时，
+    // 改用 `mode: rule` + `[白名单 DIRECT, 局域网 DIRECT, MATCH,<主线路>]`，
+    // 既保证除白名单外 100% 流量强制走代理，又确保微信 / QQ 始终严格走本地直连！
+    let use_rule_for_global_with_whitelist = params.force_tun
+        || (params.mode == GatewayMode::Global && !params.direct_whitelist_processes.is_empty());
+
+    if use_rule_for_global_with_whitelist {
+        for lan_rule in [
+            "DOMAIN-SUFFIX,local,DIRECT",
+            "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+            "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+            "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+            "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+            "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve",
+        ] {
+            final_rules.push(Value::String(lan_rule.into()));
+        }
+        final_rules.push(Value::String(format!("MATCH,{}", primary_group)));
+    } else {
+        // Layer 2：用户“网站打不开一键修复”个人规则
+        for rule in &params.personal_rules {
+            let domain = sanitize_domain(&rule.domain);
+            if domain.is_empty() {
+                continue;
+            }
+            let target = if rule.action == "direct" {
+                "DIRECT".to_string()
+            } else {
+                primary_group.clone()
+            };
+            final_rules.push(Value::String(format!("DOMAIN-SUFFIX,{},{}", domain, target)));
+        }
+
+        // 轻量场景补全规则（仅在订阅未自带对应场景分组时追加）
+        for sr in injected_scene_rules {
+            final_rules.push(Value::String(sr));
+        }
+
+        if existing_rules.is_empty() {
+            // 当用户导入纯节点订阅（无自带规则）时，自动补齐内置国内直连 + 海外智能分流规则
+            let default_rules = if has_geosite {
+                vec![
+                    "DOMAIN-SUFFIX,local,DIRECT".to_string(),
+                    "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve".to_string(),
+                    "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve".to_string(),
+                    "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve".to_string(),
+                    "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve".to_string(),
+                    "GEOSITE,cn,DIRECT".to_string(),
+                    "GEOIP,CN,DIRECT,no-resolve".to_string(),
+                    format!("MATCH,{}", primary_group),
+                ]
+            } else {
+                vec![
+                    "DOMAIN-SUFFIX,local,DIRECT".to_string(),
+                    "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve".to_string(),
+                    "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve".to_string(),
+                    "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve".to_string(),
+                    "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve".to_string(),
+                    "GEOIP,CN,DIRECT,no-resolve".to_string(),
+                    format!("MATCH,{}", primary_group),
+                ]
+            };
+            for r in default_rules {
+                final_rules.push(Value::String(r));
+            }
+        } else {
+            final_rules.extend(existing_rules);
+        }
+    }
+    root.insert(Value::String("rules".into()), Value::Sequence(final_rules));
+
+    // 4. Layer 3 强接管网关关键字段（遵循 OpenSurge 理念：保护本地控制面安全，避免原始订阅污染端口或暴露公网）
+    root.remove(Value::String("port".into()));
+    root.remove(Value::String("socks-port".into()));
+    root.remove(Value::String("redir-port".into()));
+    root.remove(Value::String("tproxy-port".into()));
+    root.remove(Value::String("external-ui".into()));
+
+    root.insert(
+        Value::String("mixed-port".into()),
+        Value::Number(params.mixed_port.into()),
+    );
+    root.insert(Value::String("allow-lan".into()), Value::Bool(false));
+    root.insert(
+        Value::String("bind-address".into()),
+        Value::String("127.0.0.1".into()),
+    );
+    let effective_mihomo_mode = if use_rule_for_global_with_whitelist {
+        "rule"
+    } else {
+        params.mode.to_mihomo_mode()
+    };
+    root.insert(
+        Value::String("mode".into()),
+        Value::String(effective_mihomo_mode.into()),
+    );
+    root.insert(
+        Value::String("log-level".into()),
+        Value::String("warning".into()),
+    );
+    root.insert(Value::String("ipv6".into()), Value::Bool(false));
+    root.insert(
+        Value::String("external-controller".into()),
+        Value::String(format!("127.0.0.1:{}", params.controller_port)),
+    );
+    root.insert(
+        Value::String("secret".into()),
+        Value::String(params.controller_secret.clone()),
+    );
+    root.insert(Value::String("geodata-mode".into()), Value::Bool(has_geosite));
+    root.insert(Value::String("geo-auto-update".into()), Value::Bool(false));
+    root.insert(
+        Value::String("find-process-mode".into()),
+        Value::String("strict".into()),
+    );
+
+    if params.force_tun {
+        if let Some(iface) = params
+            .physical_interface
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            root.insert(
+                Value::String("interface-name".into()),
+                Value::String(iface.to_string()),
+            );
+        }
+        root.insert(
+            Value::String("dns".into()),
+            Value::Mapping(build_takeover_dns_map(
+                params.dns_port,
+                params.bypass_wechat_dns,
+                params.bypass_qq_dns,
+            )),
+        );
+        root.insert(
+            Value::String("tun".into()),
+            Value::Mapping(build_takeover_tun_map(params.physical_interface.is_none())),
+        );
+    } else {
+        let mut tun_map = Mapping::new();
+        tun_map.insert("enable".into(), Value::Bool(false));
+        root.insert(Value::String("tun".into()), Value::Mapping(tun_map));
+    }
+
+    // 确保开启统一连接统计
+    let mut profile_map = Mapping::new();
+    profile_map.insert("store-selected".into(), Value::Bool(true));
+    profile_map.insert("store-fake-ip".into(), Value::Bool(false));
+    root.insert(Value::String("profile".into()), Value::Mapping(profile_map));
+
+    let rendered = serde_yaml::to_string(&Value::Mapping(root))
+        .context("序列化运行期配置失败")?;
+
+    Ok((
+        rendered,
+        SynthesizedMeta {
+            primary_group,
+            scenes,
+            nodes,
+        },
+    ))
+}
+
+/// 生成「全局强制接管外部本地代理端口」的无环路配置：
+/// 让本机所有软件、浏览器、UDP/WebRTC 与域名解析流量 100% 经虚拟网卡转发到指定本地端口（如 127.0.0.1:10808），
+/// 同时放行目标代理程序自身与内网回环，确保不发生路由死循环。
+pub fn synthesize_force_port_takeover_yaml(params: &ForcePortTakeoverParams) -> Result<String> {
+    let mut root = Mapping::new();
+    let proxy_name = "本地强接管出口";
+
+    root.insert("mixed-port".into(), Value::Number(params.mixed_port.into()));
+    root.insert("allow-lan".into(), Value::Bool(false));
+    root.insert("bind-address".into(), Value::String("127.0.0.1".into()));
+    root.insert("mode".into(), Value::String("rule".into()));
+    root.insert("log-level".into(), Value::String("warning".into()));
+    root.insert("ipv6".into(), Value::Bool(false));
+    root.insert(
+        "external-controller".into(),
+        Value::String(format!("127.0.0.1:{}", params.controller_port)),
+    );
+    root.insert("secret".into(), Value::String(params.controller_secret.clone()));
+    root.insert("find-process-mode".into(), Value::String("strict".into()));
+    root.insert("geo-auto-update".into(), Value::Bool(false));
+
+    let has_iface = params
+        .physical_interface
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some();
+
+    if let Some(iface) = params
+        .physical_interface
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        root.insert("interface-name".into(), Value::String(iface.to_string()));
+    }
+
+    root.insert(
+        "dns".into(),
+        Value::Mapping(build_takeover_dns_map(
+            params.dns_port,
+            params.bypass_wechat_dns,
+            params.bypass_qq_dns,
+        )),
+    );
+    root.insert("tun".into(), Value::Mapping(build_takeover_tun_map(!has_iface)));
+
+    let mut proxy = Mapping::new();
+    proxy.insert("name".into(), Value::String(proxy_name.into()));
+    let proto = if params.target_protocol.eq_ignore_ascii_case("http") {
+        "http"
+    } else {
+        "socks5"
+    };
+    proxy.insert("type".into(), Value::String(proto.into()));
+    proxy.insert("server".into(), Value::String("127.0.0.1".into()));
+    proxy.insert("port".into(), Value::Number(params.target_port.into()));
+    if proto == "socks5" {
+        proxy.insert("udp".into(), Value::Bool(true));
+    }
+    root.insert("proxies".into(), Value::Sequence(vec![Value::Mapping(proxy)]));
+
+    let mut rules: Vec<Value> = Vec::new();
+    // 1. 严防路由死循环：目标端口占用程序及常见代理核心直出真实物理网卡
+    let mut bypass_procs: Vec<String> = vec![
+        "xray.exe".into(),
+        "v2ray.exe".into(),
+        "v2rayN.exe".into(),
+        "sing-box.exe".into(),
+        "clash.exe".into(),
+        "clash-verge.exe".into(),
+        "mihomo.exe".into(),
+        "WinGate.exe".into(),
+    ];
+    if let Some(owner) = params
+        .owner_process_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !bypass_procs.iter().any(|p| p.eq_ignore_ascii_case(owner)) {
+            bypass_procs.insert(0, owner.to_string());
+        }
+    }
+    // 2. 注入用户开启的“应用本地直连白名单”（例如微信、QQ，强制走物理网卡直连、绝不经过代理端口）
+    for proc_name in &params.direct_whitelist_processes {
+        let clean = sanitize_process_name(proc_name);
+        if !clean.is_empty() && !bypass_procs.iter().any(|p| p.eq_ignore_ascii_case(&clean)) {
+            bypass_procs.push(clean);
+        }
+    }
+    for proc_name in bypass_procs {
+        rules.push(Value::String(format!("PROCESS-NAME,{},DIRECT", proc_name)));
+    }
+
+    // 3. 保留本机回环与局域网内网访问
+    for lan_rule in [
+        "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+        "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+        "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+        "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+        "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve",
+    ] {
+        rules.push(Value::String(lan_rule.into()));
+    }
+
+    // 4. 其余全部流量（含浏览器、后台软件、UDP/WebRTC 与域名解析）强制走指定代理端口
+    rules.push(Value::String(format!("MATCH,{}", proxy_name)));
+    root.insert("rules".into(), Value::Sequence(rules));
+
+    serde_yaml::to_string(&Value::Mapping(root)).context("生成强制接管运行配置失败")
+}
+
+fn build_takeover_dns_map(
+    dns_port: u16,
+    bypass_wechat_dns: bool,
+    bypass_qq_dns: bool,
+) -> Mapping {
+    let mut dns = Mapping::new();
+    dns.insert("enable".into(), Value::Bool(true));
+    dns.insert(
+        "listen".into(),
+        Value::String(format!("127.0.0.1:{}", dns_port)),
+    );
+    dns.insert("enhanced-mode".into(), Value::String("fake-ip".into()));
+    dns.insert("fake-ip-range".into(), Value::String("198.18.0.1/16".into()));
+
+    let mut fake_ip_filter: Vec<Value> = vec![
+        Value::String("*.lan".into()),
+        Value::String("*.local".into()),
+        Value::String("+.msftconnecttest.com".into()),
+        Value::String("+.msftncsi.com".into()),
+    ];
+    let mut policy_map = Mapping::new();
+    let mut seen_domains: HashSet<&str> = HashSet::new();
+    let cn_dns = Value::Sequence(vec![
+        Value::String("119.29.29.29".into()),
+        Value::String("223.5.5.5".into()),
+    ]);
+
+    if bypass_wechat_dns {
+        for &d in WECHAT_DIRECT_DOMAINS {
+            if seen_domains.insert(d) {
+                fake_ip_filter.push(Value::String(d.into()));
+                policy_map.insert(Value::String(d.into()), cn_dns.clone());
+            }
+        }
+    }
+    if bypass_qq_dns {
+        for &d in QQ_DIRECT_DOMAINS {
+            if seen_domains.insert(d) {
+                fake_ip_filter.push(Value::String(d.into()));
+                policy_map.insert(Value::String(d.into()), cn_dns.clone());
+            }
+        }
+    }
+
+    dns.insert("fake-ip-filter".into(), Value::Sequence(fake_ip_filter));
+    if !policy_map.is_empty() {
+        dns.insert("nameserver-policy".into(), Value::Mapping(policy_map));
+    }
+    dns.insert(
+        "nameserver".into(),
+        Value::Sequence(vec![
+            Value::String("1.1.1.1".into()),
+            Value::String("8.8.8.8".into()),
+        ]),
+    );
+    dns.insert(
+        "proxy-server-nameserver".into(),
+        Value::Sequence(vec![Value::String("223.5.5.5".into())]),
+    );
+    dns
+}
+
+fn build_takeover_tun_map(auto_detect: bool) -> Mapping {
+    let mut tun = Mapping::new();
+    tun.insert("enable".into(), Value::Bool(true));
+    tun.insert("device".into(), Value::String("WinGateTakeover".into()));
+    tun.insert("stack".into(), Value::String("mixed".into()));
+    tun.insert("auto-route".into(), Value::Bool(true));
+    tun.insert("auto-detect-interface".into(), Value::Bool(auto_detect));
+    tun.insert("strict-route".into(), Value::Bool(true));
+    tun.insert(
+        "dns-hijack".into(),
+        Value::Sequence(vec![
+            Value::String("any:53".into()),
+            Value::String("tcp://any:53".into()),
+        ]),
+    );
+    tun
+}
+
+/// 运行期配置预校验与事务式原子写入：
+/// 必须通过 `mihomo -t -d <runtime_dir> -f runtime.candidate.yaml` 校验，失败则立刻回滚保留原配置
+pub fn validate_and_commit_runtime_config(
+    mihomo_bin: &Path,
+    runtime_dir: &Path,
+    candidate_yaml: &str,
+) -> Result<std::path::PathBuf> {
+    std::fs::create_dir_all(runtime_dir)
+        .with_context(|| format!("创建运行期目录失败: {}", runtime_dir.display()))?;
+
+    let candidate_path = runtime_dir.join("runtime.candidate.yaml");
+    let final_path = runtime_dir.join("runtime.yaml");
+
+    std::fs::write(&candidate_path, candidate_yaml).context("写入待校验配置失败")?;
+
+    let mut cmd = Command::new(mihomo_bin);
+    cmd.arg("-t")
+        .arg("-d")
+        .arg(runtime_dir)
+        .arg("-f")
+        .arg(&candidate_path);
+
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let output = cmd
+        .output()
+        .map_err(|_| anyhow!("无法启动内置加速核心进行配置检查，请确认程序文件完整"))?;
+
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&candidate_path);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        log::warn!("配置预校验失败，已自动回滚保留原配置: {} {}", stdout, stderr);
+        return Err(anyhow!(
+            "这份订阅配置存在不兼容内容，系统已自动取消应用并保留你原来的可用线路"
+        ));
+    }
+
+    // 校验通过，原子替换运行期配置
+    std::fs::copy(&candidate_path, &final_path).context("提交运行期配置失败")?;
+    let _ = std::fs::remove_file(&candidate_path);
+    Ok(final_path)
+}
+
+pub fn sanitize_domain(raw: &str) -> String {
+    let s = raw.trim().to_lowercase();
+    let without_scheme = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+        .unwrap_or(&s);
+    let host_port = without_scheme.split('/').next().unwrap_or("");
+    let host = host_port.split(':').next().unwrap_or("");
+    host.trim_matches('.').to_string()
+}
+
+fn build_select_group(name: &str, options: &[String]) -> Mapping {
+    let mut m = Mapping::new();
+    m.insert("name".into(), Value::String(name.into()));
+    m.insert("type".into(), Value::String("select".into()));
+    m.insert(
+        "proxies".into(),
+        Value::Sequence(options.iter().cloned().map(Value::String).collect()),
+    );
+    m
+}
+
+fn build_scene_options(
+    primary_group: &str,
+    proxy_names: &[String],
+    include_direct: bool,
+) -> Vec<String> {
+    let mut opts = Vec::new();
+    opts.push(AUTO_FASTEST_GROUP.to_string());
+    if primary_group != AUTO_FASTEST_GROUP {
+        opts.push(primary_group.to_string());
+    }
+    for n in proxy_names {
+        if !opts.contains(n) {
+            opts.push(n.clone());
+        }
+    }
+    if include_direct && !opts.iter().any(|x| x == "DIRECT") {
+        opts.push("DIRECT".to_string());
+    }
+    opts
+}
+
+fn find_matching_select_group(groups: &[Value], keywords: &[&str]) -> Option<String> {
+    for g in groups {
+        let Some(m) = g.as_mapping() else { continue };
+        let gtype = m
+            .get(Value::String("type".into()))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !gtype.eq_ignore_ascii_case("select") {
+            continue;
+        }
+        let Some(name) = m
+            .get(Value::String("name".into()))
+            .and_then(|v| v.as_str())
+        else {
+            continue;
+        };
+        let upper = name.to_uppercase();
+        for kw in keywords {
+            if upper.contains(&kw.to_uppercase()) || name.contains(kw) {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn first_select_group(groups: &[Value]) -> Option<String> {
+    for g in groups {
+        let Some(m) = g.as_mapping() else { continue };
+        let gtype = m
+            .get(Value::String("type".into()))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if gtype.eq_ignore_ascii_case("select") {
+            if let Some(name) = m
+                .get(Value::String("name".into()))
+                .and_then(|v| v.as_str())
+            {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_group_options(groups: &[Value], group_name: &str) -> Vec<String> {
+    for g in groups {
+        let Some(m) = g.as_mapping() else { continue };
+        let name = m
+            .get(Value::String("name".into()))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if name == group_name {
+            if let Some(seq) = m
+                .get(Value::String("proxies".into()))
+                .and_then(|v| v.as_sequence())
+            {
+                return seq
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect();
+            }
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn sample_params() -> SynthesisParams {
+        SynthesisParams {
+            mixed_port: 7897,
+            mode: GatewayMode::Smart,
+            controller_port: 19090,
+            controller_secret: "testsecret123456".into(),
+            personal_rules: vec![PersonalRule {
+                id: "1".into(),
+                domain: "https://Example.com/path".into(),
+                action: "direct".into(),
+                created_at: 1,
+            }],
+            force_tun: false,
+            physical_interface: None,
+            dns_port: 1053,
+            direct_whitelist_processes: collect_direct_whitelist_processes(true, true, true, &[]),
+            bypass_wechat_dns: true,
+            bypass_qq_dns: true,
+        }
+    }
+
+    #[test]
+    fn test_three_layer_synthesis_and_real_mihomo_validation() {
+        let raw_sub = r#"
+proxies:
+  - name: "日本高速 01"
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: aes-256-gcm
+    password: "demo-password"
+  - name: "新加坡看剧 02"
+    type: trojan
+    server: 198.51.100.20
+    port: 443
+    password: "demo-password"
+"#;
+
+        let resources_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
+        let mihomo_bin = resources_dir.join("mihomo.exe");
+        let runtime_dir =
+            std::env::temp_dir().join(format!("wingate_synth_test_{}", uuid::Uuid::new_v4()));
+
+        ensure_geo_files(&resources_dir, &runtime_dir).unwrap();
+        let has_geosite = runtime_dir.join("geosite.dat").exists();
+
+        let (yaml, meta) =
+            synthesize_runtime_yaml(Some(raw_sub), &sample_params(), has_geosite).unwrap();
+        assert_eq!(meta.nodes.len(), 2);
+        assert!(yaml.contains("PROCESS-NAME,WeChat.exe,DIRECT"));
+        assert!(yaml.contains("PROCESS-NAME,Weixin.exe,DIRECT"));
+        assert!(yaml.contains("PROCESS-NAME,QQ.exe,DIRECT"));
+        assert!(yaml.contains("PROCESS-NAME,QQNT.exe,DIRECT"));
+        assert!(yaml.contains("DOMAIN-SUFFIX,example.com,DIRECT"));
+        assert!(yaml.contains("external-controller: 127.0.0.1:19090"));
+
+        // 验证「全部加速 + 微信/QQ 白名单」自动切为 rule + MATCH，确保白名单绝不被 global 模式绕过
+        let mut global_params = sample_params();
+        global_params.mode = GatewayMode::Global;
+        let (global_yaml, _) =
+            synthesize_runtime_yaml(Some(raw_sub), &global_params, has_geosite).unwrap();
+        assert!(global_yaml.contains("mode: rule"));
+        assert!(global_yaml.contains("PROCESS-NAME,WeChat.exe,DIRECT"));
+        assert!(global_yaml.contains("PROCESS-NAME,QQ.exe,DIRECT"));
+        assert!(global_yaml.contains(&format!("MATCH,{}", meta.primary_group)));
+
+        if mihomo_bin.exists() {
+            // 1. 合法配置应通过真实 mihomo -t 校验并写入 runtime.yaml
+            let committed =
+                validate_and_commit_runtime_config(&mihomo_bin, &runtime_dir, &yaml).unwrap();
+            assert!(committed.exists());
+
+            // 1b. 全部加速 + 微信/QQ 白名单配置也必须通过真实 mihomo -t 校验
+            let committed_global =
+                validate_and_commit_runtime_config(&mihomo_bin, &runtime_dir, &global_yaml)
+                    .unwrap();
+            assert!(committed_global.exists());
+
+            // 2. 故意传入非法配置，必须校验失败且保留原有的 runtime.yaml（事务回滚保障）
+            let broken_yaml = "proxies:\n  - name: broken\n    type: unknown_bad_proto\n";
+            let err =
+                validate_and_commit_runtime_config(&mihomo_bin, &runtime_dir, broken_yaml);
+            assert!(err.is_err());
+            let still_valid = std::fs::read_to_string(&committed).unwrap();
+            assert!(still_valid.contains("日本高速 01"));
+        }
+
+        let _ = std::fs::remove_dir_all(&runtime_dir);
+    }
+
+    #[test]
+    fn test_force_port_takeover_yaml_passes_real_mihomo_validation() {
+        let resources_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
+        let mihomo_bin = resources_dir.join("mihomo.exe");
+        let runtime_dir =
+            std::env::temp_dir().join(format!("wingate_takeover_test_{}", uuid::Uuid::new_v4()));
+        ensure_geo_files(&resources_dir, &runtime_dir).unwrap();
+
+        let whitelist = collect_direct_whitelist_processes(
+            true,
+            true,
+            true,
+            &["C:\\Apps\\baidunetdisk.exe".into()],
+        );
+        let yaml = synthesize_force_port_takeover_yaml(&ForcePortTakeoverParams {
+            target_port: 10808,
+            target_protocol: "socks5".into(),
+            owner_process_name: Some("v2rayN.exe".into()),
+            physical_interface: None,
+            mixed_port: 17897,
+            controller_port: 19095,
+            controller_secret: "takeovertestsecret".into(),
+            dns_port: 11053,
+            direct_whitelist_processes: whitelist,
+            bypass_wechat_dns: true,
+            bypass_qq_dns: true,
+        })
+        .unwrap();
+
+        assert!(yaml.contains("device: WinGateTakeover"));
+        assert!(yaml.contains("PROCESS-NAME,v2rayN.exe,DIRECT"));
+        assert!(yaml.contains("PROCESS-NAME,WeChat.exe,DIRECT"));
+        assert!(yaml.contains("PROCESS-NAME,Weixin.exe,DIRECT"));
+        assert!(yaml.contains("PROCESS-NAME,QQ.exe,DIRECT"));
+        assert!(yaml.contains("PROCESS-NAME,QQNT.exe,DIRECT"));
+        assert!(yaml.contains("PROCESS-NAME,baidunetdisk.exe,DIRECT"));
+        assert!(yaml.contains("+.weixin.qq.com"));
+        assert!(yaml.contains("+.qq.com"));
+        assert!(yaml.contains("nameserver-policy:"));
+        assert!(yaml.contains("MATCH,本地强接管出口"));
+
+        if mihomo_bin.exists() {
+            let committed =
+                validate_and_commit_runtime_config(&mihomo_bin, &runtime_dir, &yaml).unwrap();
+            assert!(committed.exists());
+        }
+        let _ = std::fs::remove_dir_all(&runtime_dir);
+    }
+}

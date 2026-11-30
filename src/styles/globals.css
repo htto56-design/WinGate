@@ -1,0 +1,145 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root,
+[data-theme="light"] {
+  --bg-canvas: #f5f8f6;
+  --bg-sidebar: #edf3f2;
+  --bg-surface: #ffffff;
+  --bg-surface-hover: #edf3f2;
+  --bg-control: #e3ecea;
+  --border-hairline: #d7e2df;
+  --text-primary: #183530;
+  --text-secondary: #546a65;
+  --accent: #086e62;
+  --accent-hover: #07594f;
+  --accent-soft: rgba(8, 110, 98, 0.1);
+  --status-green: #237d4a;
+  --status-green-soft: rgba(40, 205, 65, 0.12);
+  --status-amber: #9c580d;
+  --status-amber-soft: rgba(255, 149, 0, 0.14);
+  --status-red: #b63b36;
+  --status-red-soft: rgba(255, 59, 48, 0.12);
+  --shadow-card: 0 2px 8px rgba(19, 57, 50, .035);
+  --shadow-popover: 0 8px 28px rgba(0, 0, 0, 0.12);
+  color-scheme: light;
+}
+
+[data-theme="dark"] {
+  --bg-canvas: #11201e;
+  --bg-sidebar: #162825;
+  --bg-surface: #1c312d;
+  --bg-surface-hover: #243d37;
+  --bg-control: #304640;
+  --border-hairline: #38504a;
+  --text-primary: #edf3f2;
+  --text-secondary: #b1c5bd;
+  --accent: #26857a;
+  --accent-hover: #23796e;
+  --accent-soft: rgba(96, 205, 179, 0.16);
+  --status-green: #30d158;
+  --status-green-soft: rgba(48, 209, 88, 0.16);
+  --status-amber: #ff9f0a;
+  --status-amber-soft: rgba(255, 159, 10, 0.16);
+  --status-red: #ff453a;
+  --status-red-soft: rgba(255, 69, 58, 0.16);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.45);
+  color-scheme: dark;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable",
+      "Microsoft YaHei UI", "PingFang SC", sans-serif;
+    font-size: 14px;
+    line-height: 1.45;
+  }
+
+  button,
+  input,
+  select {
+    font-family: inherit;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.hig-card {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: 12px;
+  box-shadow: var(--shadow-card);
+}
+
+.hig-group-box {
+  background-color: var(--bg-sidebar);
+  border: 1px solid var(--border-hairline);
+  border-radius: 12px;
+}
+
+/* 细克制滚动条，符合桌面端 Apple HIG 观感 */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(128, 128, 134, 0.28);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(128, 128, 134, 0.45);
+}
+
+.app-rail { width: 186px; flex: none; display: flex; flex-direction: column; background: var(--bg-surface); border-right: 1px solid var(--border-hairline); }
+.app-rail nav { flex: 1; overflow-y: auto; padding: 23px 12px 14px; }
+.rail-group + .rail-group { margin-top: 19px; }
+.rail-group p { margin: 0 0 6px 13px; color: var(--text-secondary); font-size: 11px; font-weight: 600; letter-spacing: .08em; }
+.rail-group button { width: 100%; display: flex; align-items: center; gap: 12px; border-radius: 9px; padding: 9px 13px; margin: 2px 0; color: var(--text-secondary); text-align: left; font-size: 14px; }
+.rail-group button:hover { background: var(--bg-surface-hover); color: var(--text-primary); }
+.rail-group button[aria-current="page"] { background: var(--accent-soft); color: #086556; font-weight: 650; box-shadow: inset 3px 0 #11816e; }
+[data-theme="dark"] .rail-group button[aria-current="page"] { color: #a0edda; }
+.rail-device { margin: 0 14px; padding: 14px 7px; border-top: 1px solid var(--border-hairline); display: flex; align-items: center; gap: 10px; color: var(--text-secondary); }
+.rail-device div { min-width: 0; }
+.rail-device strong, .rail-device small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rail-device strong { font-size: 13px; color: var(--text-primary); }
+.rail-device small { font-size: 11px; margin-top: 2px; }
+.page-content { width: 100%; max-width: 1100px; padding: 24px clamp(18px, 2.8vw, 40px) 32px; margin: 0 auto; }
+.page-heading { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 7px 18px; margin-bottom: 20px; }
+.page-heading h1 { font-size: 27px; line-height: 1.3; font-weight: 690; letter-spacing: -.035em; }
+.page-heading > div > p { color: var(--text-secondary); font-size: 13px; margin-top: 6px; }
+.page-help { align-self: center; }
+.page-help summary { list-style: none; display: flex; align-items: center; justify-content: flex-end; gap: 6px; padding: 5px 0; color: var(--text-secondary); cursor: pointer; font-size: 12px; }
+.page-help summary::-webkit-details-marker { display: none; }
+.page-help[open] { grid-column: 1 / -1; }
+.page-help[open] summary { justify-content: flex-start; }
+.page-help p { border-left: 3px solid var(--accent); background: var(--bg-surface); color: var(--text-secondary); padding: 10px 13px; border-radius: 0 8px 8px 0; line-height: 1.7; font-size: 13px; }
+.overview-stack { display: grid; gap: 15px; }
+.route-hero { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 22px 26px; color: #fff; border-radius: 16px; background: radial-gradient(ellipse at 93% 90%, #276b63 0, transparent 55%), linear-gradient(110deg, #103d38, #175248); }
+.route-label { display: flex; align-items: center; gap: 7px; font-size: 12px; color: #b9e0d4; }
+.route-copy h2 { margin: 6px 0 13px; font-size: clamp(21px, 2.3vw, 30px); line-height: 1.25; font-weight: 640; }
+.route-copy button { display: inline-flex; align-items: center; gap: 7px; color: white; border: 1px solid #66958b; border-radius: 7px; padding: 5px 9px; font-size: 12px; }
+.route-copy button:hover { background: #285f55; }
+.route-map { display: flex; align-items: flex-start; padding: 8px; color: #dcf5ec; }
+.route-map span { display: grid; justify-items: center; gap: 7px; width: 54px; font-size: 11px; }
+.route-map svg { box-sizing: content-box; border: 1px solid #6d9d92; border-radius: 12px; padding: 11px; background: #20594f; }
+.route-map i { border-top: 1px dashed #8ab6ab; width: clamp(14px, 3vw, 40px); margin-top: 23px; }
+button:focus-visible, summary:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+@media (max-height: 680px) { .rail-group + .rail-group { margin-top: 10px; } .app-rail nav { padding-top: 14px; } }
+@media (max-width: 850px) { .app-rail { width: 145px; } .route-map { display: none; } .page-content { padding: 18px; } }

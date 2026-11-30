@@ -1,0 +1,16 @@
+node_modules/
+dist/
+data/
+/WinGate-App/*
+!/WinGate-App/WinGate.exe
+!/WinGate-App/resources/
+/WinGate-App/resources/*
+!/WinGate-App/resources/mihomo.exe
+!/WinGate-App/resources/wintun.dll
+!/WinGate-App/resources/country.mmdb
+!/WinGate-App/resources/geoip.dat
+!/WinGate-App/resources/geosite.dat
+src-tauri/target/
+*.log
+.DS_Store
+Thumbs.db

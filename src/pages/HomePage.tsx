@@ -1,0 +1,77 @@
+import { useState } from "react";
+import { ArrowUpRight, Globe2, Laptop, Route, SlidersHorizontal } from "lucide-react";
+import { ToggleSwitch } from "../components/ToggleSwitch";
+import { isTauriRuntime } from "../api/tauri";
+import { MetricStrip } from "../components/MetricStrip";
+import { SpeedChart } from "../components/SpeedChart";
+import { useAppStore } from "../stores/useAppStore";
+
+/** 独立订阅实时网速与曲线，避免遥测刷新带动上方开关与输入框重渲染 */
+function HomeSpeedSection() {
+  const telemetry = useAppStore((s) => s.telemetry);
+  const gatewayEnabled = useAppStore((s) => s.gateway.enabled);
+
+  return (
+    <>
+      <MetricStrip
+        downBps={telemetry.downBps}
+        upBps={telemetry.upBps}
+        activeProcessCount={telemetry.topProcesses.length}
+        activeConnections={telemetry.activeConnections}
+        todayTotalBytes={telemetry.todayTotalBytes}
+        todayDownBytes={telemetry.todayDownBytes}
+        todayUpBytes={telemetry.todayUpBytes}
+        monitoringLocal={telemetry.monitoringLocal}
+      />
+
+      <SpeedChart
+        history={telemetry.history}
+        gatewayEnabled={gatewayEnabled}
+        proxyBps={telemetry.proxyBps}
+        directBps={telemetry.directBps}
+        downBps={telemetry.downBps}
+        upBps={telemetry.upBps}
+      />
+    </>
+  );
+}
+
+export function HomePage() {
+  const status = useAppStore((s) => s.gateway.status);
+  const enabled = useAppStore((s) => s.gateway.enabled);
+  const takeover = useAppStore((s) => s.forceTakeover.enabled);
+  const loading = useAppStore((s) => s.loading.bootstrapping);
+  const [restoreFailed, setRestoreFailed] = useState(false);
+  const direct = useAppStore((s) => s.gateway.directMode);
+  const busy = useAppStore((s) => s.loading.togglingDirect || s.loading.togglingGateway || s.loading.togglingTakeover || s.loading.switchingMode);
+  const toggleDirect = useAppStore((s) => s.toggleDirect);
+  const navigate = useAppStore((s) => s.setNavTab);
+  const label = loading ? "正在读取状态" : direct ? "已开启一键直连" : status === "error" ? "代理连接异常" : status === "starting" ? "代理正在连接" : takeover ? "正在使用全机代理" : enabled ? "正在使用订阅代理" : "WinGate 代理已关闭";
+
+  return (
+    <div className="overview-stack">
+      <section className="route-hero">
+        <div className="route-copy"><span className="route-label"><Route size={14} /> 当前上网方式</span>
+          <h2>{label}</h2>
+          <button type="button" onClick={() => navigate("proxy")}><SlidersHorizontal size={14} /> 管理电脑代理 <ArrowUpRight size={14} /></button>
+        </div>
+        <div className="route-map" aria-hidden="true">
+          <span><Laptop size={24} />电脑</span><i />
+          <span><Route size={24} />{loading ? "读取中" : takeover || enabled ? "WinGate" : "原有网络"}</span><i />
+          <span><Globe2 size={24} />互联网</span>
+        </div>
+      </section>
+      <section className="hig-card px-5 py-4 flex items-center justify-between gap-5">
+        <div><h2 className="text-[15px] font-semibold">一键直连</h2>
+          <p className="text-[13px] text-ink-secondary mt-1">开启后，停止 WinGate 代理并关闭 Windows 手动和自动代理。关闭开关会恢复原来的设置和线路。</p>
+          <small className="text-ink-secondary">独立 VPN 和在软件内单独设置的代理，仍需在对应软件里关闭。</small>
+          {direct && restoreFailed && <button type="button" disabled={busy} className="block mt-1 text-accent underline" onClick={() => void toggleDirect(false, false)}>放弃恢复原线路，保持当前网络</button>}
+        </div>
+        <div className="flex items-center gap-2 shrink-0"><span className="text-xs text-ink-secondary">{busy ? "切换中…" : direct ? "已开启" : "已关闭"}</span>
+          <ToggleSwitch checked={direct} onChange={async (next) => setRestoreFailed(!(await toggleDirect(next)) && !next)} disabled={loading || busy || !isTauriRuntime()} ariaLabel="一键直连" />
+        </div>
+      </section>
+      <HomeSpeedSection />
+    </div>
+  );
+}

@@ -1,0 +1,609 @@
+use std::net::IpAddr;
+use std::time::Duration;
+
+use chrono::Local;
+use serde_json::Value;
+
+use crate::models::{DnsLeakInfo, IpGeoInfo, NetworkEnvironmentReport, OpenPortInfo};
+use crate::windows::geo::{country_code_to_flag, OfflineGeoReader};
+use crate::windows::netmon::LocalNetMonitor;
+use crate::windows::sysproxy;
+
+/// 从系统代理字符串（如 "127.0.0.1:10808"）提取本地代理端口号
+pub fn parse_proxy_port(server: &str) -> Option<u16> {
+    let trimmed = server.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for segment in trimmed.split(';') {
+        let part = segment.trim();
+        let host_port = match part.split_once('=') {
+            Some((_, v)) => v.trim(),
+            None => part,
+        };
+        let stripped = host_port
+            .strip_prefix("http://")
+            .or_else(|| host_port.strip_prefix("https://"))
+            .or_else(|| host_port.strip_prefix("socks5://"))
+            .unwrap_or(host_port);
+        if let Some((_, p)) = stripped.rsplit_once(':') {
+            if let Ok(port) = p.parse::<u16>() {
+                return Some(port);
+            }
+        }
+    }
+    None
+}
+
+fn build_effective_proxy_url(
+    gateway_running: bool,
+    mixed_port: u16,
+    proxy_owner: Option<&str>,
+) -> (Option<String>, String) {
+    if gateway_running {
+        return (
+            Some(format!("http://127.0.0.1:{}", mixed_port)),
+            format!("当前由 WinGate 接管出口（端口 {}）", mixed_port),
+        );
+    }
+
+    if let Ok(sp) = sysproxy::read_system_proxy() {
+        if sp.enabled && !sp.server.trim().is_empty() {
+            let url = if sp.server.contains("://") {
+                sp.server.trim().to_string()
+            } else if let Some(port) = parse_proxy_port(&sp.server) {
+                format!("http://127.0.0.1:{}", port)
+            } else {
+                format!("http://{}", sp.server.trim())
+            };
+            let label = match proxy_owner {
+                Some(owner) => format!(
+                    "当前系统正经由 {}（{}）代理上网",
+                    owner,
+                    sp.server.trim()
+                ),
+                None => format!("当前系统正经由其他代理软件上网（{}）", sp.server.trim()),
+            };
+            return (Some(url), label);
+        }
+    }
+
+    if let Some(tun_name) = LocalNetMonitor::detect_conflict_tun_adapter() {
+        return (
+            None,
+            format!("当前电脑正通过外部代理虚拟网卡（{}）联网", tun_name),
+        );
+    }
+
+    (None, "当前为电脑原生宽带直连（未启用系统代理）".to_string())
+}
+
+/// 纯客观检测当前网络环境：
+/// 1. 国内直连出口 IP & 归属地 vs 当前海外/代理出口 IP & 归属地（含 Cloudflare 交叉判定）
+/// 2. 域名解析（DNS）出口归属地检测
+/// 3. 开放端口客观统计（不干预用户防火墙或无关系统设置）
+pub async fn inspect_network_environment(
+    gateway_running: bool,
+    mixed_port: u16,
+    open_ports: &[OpenPortInfo],
+) -> NetworkEnvironmentReport {
+    let sys_proxy_state = sysproxy::read_system_proxy().ok();
+    let detected_system_proxy = sys_proxy_state
+        .as_ref()
+        .filter(|s| s.enabled && !s.server.trim().is_empty())
+        .map(|s| s.server.trim().to_string());
+
+    let detected_proxy_process = detected_system_proxy
+        .as_deref()
+        .and_then(parse_proxy_port)
+        .and_then(|port| {
+            open_ports
+                .iter()
+                .find(|p| p.protocol == "TCP" && p.port == port)
+                .map(|p| p.display_name.clone())
+        });
+
+    let (effective_proxy_url, route_mode_summary) =
+        build_effective_proxy_url(gateway_running, mixed_port, detected_proxy_process.as_deref());
+
+    let direct_client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .user_agent("WinGate-EnvCheck/1.0")
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let effective_client = match &effective_proxy_url {
+        Some(purl) => reqwest::Proxy::all(purl)
+            .ok()
+            .and_then(|p| {
+                reqwest::Client::builder()
+                    .proxy(p)
+                    .timeout(Duration::from_secs(3))
+                    .user_agent("WinGate-EnvCheck/1.0")
+                    .build()
+                    .ok()
+            })
+            .unwrap_or_else(|| direct_client.clone()),
+        None => direct_client.clone(),
+    };
+
+    let (domestic_ip, effective_ip, cf_trace, dns_raw) = tokio::join!(
+        fetch_domestic_ip(&direct_client),
+        fetch_effective_geo_ip(&effective_client),
+        fetch_cloudflare_trace(&effective_client),
+        fetch_dns_exit(&effective_client),
+    );
+
+    let (cloudflare_ip, cloudflare_country) = cf_trace;
+    let dns_leak = evaluate_dns_leak(dns_raw, &effective_ip, effective_proxy_url.is_some());
+
+    let total_port_count = open_ports.len();
+    let exposed_port_count = open_ports
+        .iter()
+        .filter(|p| p.scope == "lan_exposed")
+        .count();
+    let in_use_port_count = open_ports.iter().filter(|p| p.in_use).count();
+    let high_risk_port_count = open_ports
+        .iter()
+        .filter(|p| p.risk_level == "high")
+        .count();
+
+    NetworkEnvironmentReport {
+        checked_at: Local::now().timestamp(),
+        route_mode_summary,
+        detected_system_proxy,
+        detected_proxy_process,
+        domestic_ip,
+        effective_ip,
+        cloudflare_country,
+        cloudflare_ip,
+        dns_leak,
+        total_port_count,
+        exposed_port_count,
+        in_use_port_count,
+        high_risk_port_count,
+    }
+}
+
+/// 精确反查任意一组公网 IP 的归属地（国家、省市、运营商），专用于标明 WebRTC 泄露出的每个公网 IP 在哪儿
+pub async fn lookup_ips_geo(
+    ips: Vec<String>,
+    gateway_running: bool,
+    mixed_port: u16,
+    offline_geo: std::sync::Arc<std::sync::RwLock<OfflineGeoReader>>,
+) -> Vec<IpGeoInfo> {
+    let (effective_proxy_url, _) = build_effective_proxy_url(gateway_running, mixed_port, None);
+
+    let direct_client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .user_agent("WinGate-GeoLookup/1.0")
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let proxy_client = effective_proxy_url
+        .as_deref()
+        .and_then(|u| reqwest::Proxy::all(u).ok())
+        .and_then(|p| {
+            reqwest::Client::builder()
+                .proxy(p)
+                .timeout(Duration::from_secs(3))
+                .user_agent("WinGate-GeoLookup/1.0")
+                .build()
+                .ok()
+        });
+
+    // 全部 IP 并发反查，不再逐个串行等待
+    let futs = ips
+        .into_iter()
+        .map(|raw| raw.trim().to_string())
+        .filter(|ip| !ip.is_empty())
+        .take(8)
+        .map(|ip| {
+            let direct = direct_client.clone();
+            let proxy = proxy_client.clone();
+            let geo = offline_geo.clone();
+            async move { lookup_single_ip_geo(&ip, &direct, proxy.as_ref(), &geo).await }
+        });
+    futures_util::future::join_all(futs).await
+}
+
+async fn lookup_single_ip_geo(
+    ip: &str,
+    direct_client: &reqwest::Client,
+    proxy_client: Option<&reqwest::Client>,
+    offline_geo: &std::sync::RwLock<OfflineGeoReader>,
+) -> IpGeoInfo {
+    // 1. 优先用当前可用通道查 ipwho.is（支持国内+海外 IP 精确省市与运营商）
+    let primary = proxy_client.unwrap_or(direct_client);
+    if let Ok(resp) = primary
+        .get(format!("https://ipwho.is/{}?lang=zh-CN", ip))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(v) = resp.json::<Value>().await {
+                if v.get("success").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    let country = v.get("country").and_then(|x| x.as_str()).unwrap_or("");
+                    let code = v.get("country_code").and_then(|x| x.as_str()).unwrap_or("");
+                    let region = v.get("region").and_then(|x| x.as_str()).unwrap_or("");
+                    let city = v.get("city").and_then(|x| x.as_str()).unwrap_or("");
+                    let isp = v
+                        .get("connection")
+                        .and_then(|c| c.get("isp").or_else(|| c.get("org")))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
+                    return IpGeoInfo {
+                        reachable: true,
+                        ip: ip.to_string(),
+                        country: country.to_string(),
+                        country_code: code.to_uppercase(),
+                        flag: country_code_to_flag(code),
+                        region: region.to_string(),
+                        city: city.to_string(),
+                        isp: isp.to_string(),
+                        source: "ipwho.is".into(),
+                        detail: format_geo_summary(country, region, city, isp),
+                    };
+                }
+            }
+        }
+    }
+
+    // 2. 回退国内直连接口 ip.useragentinfo.com（对国内宽带 IP 省市运营商极其精准）
+    if let Ok(resp) = direct_client
+        .get(format!("https://ip.useragentinfo.com/json?ip={}", ip))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(v) = resp.json::<Value>().await {
+                let country = v.get("country").and_then(|x| x.as_str()).unwrap_or("");
+                if !country.is_empty() {
+                    let province = v.get("province").and_then(|x| x.as_str()).unwrap_or("");
+                    let city = v.get("city").and_then(|x| x.as_str()).unwrap_or("");
+                    let isp = v.get("isp").and_then(|x| x.as_str()).unwrap_or("");
+                    let code = v.get("short_name").and_then(|x| x.as_str()).unwrap_or("");
+                    return IpGeoInfo {
+                        reachable: true,
+                        ip: ip.to_string(),
+                        country: country.to_string(),
+                        country_code: code.to_uppercase(),
+                        flag: country_code_to_flag(code),
+                        region: province.to_string(),
+                        city: city.to_string(),
+                        isp: isp.to_string(),
+                        source: "国内归属库".into(),
+                        detail: format_geo_summary(country, province, city, isp),
+                    };
+                }
+            }
+        }
+    }
+
+    // 3. 离线 country.mmdb 兜底，保证绝不返回空白
+    if let Ok(parsed_ip) = ip.parse::<IpAddr>() {
+        let (code, zh, flag) = match offline_geo.read() {
+            Ok(g) => g.lookup(parsed_ip),
+            Err(_) => (String::new(), "未知".to_string(), "🌐".to_string()),
+        };
+        return IpGeoInfo {
+            reachable: true,
+            ip: ip.to_string(),
+            country: zh.clone(),
+            country_code: code,
+            flag,
+            region: String::new(),
+            city: String::new(),
+            isp: String::new(),
+            source: "本地离线库".into(),
+            detail: zh,
+        };
+    }
+
+    IpGeoInfo {
+        reachable: false,
+        ip: ip.to_string(),
+        flag: "🌐".into(),
+        detail: "未知归属地".into(),
+        ..Default::default()
+    }
+}
+
+async fn fetch_domestic_ip(client: &reqwest::Client) -> IpGeoInfo {
+    let f_ipip = async {
+        let resp = client.get("https://myip.ipip.net/json").send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let v = resp.json::<Value>().await.ok()?;
+        let data = v.get("data")?;
+        let ip = data.get("ip").and_then(|x| x.as_str())?.trim();
+        if ip.is_empty() {
+            return None;
+        }
+        let locs: Vec<&str> = data
+            .get("location")
+            .and_then(|x| x.as_array())
+            .map(|arr| arr.iter().filter_map(|i| i.as_str()).collect())
+            .unwrap_or_default();
+        let country = locs.first().copied().unwrap_or("中国");
+        let region = locs.get(1).copied().unwrap_or("");
+        let city = locs.get(2).copied().unwrap_or("");
+        let isp = locs.get(4).copied().unwrap_or("");
+        Some(IpGeoInfo {
+            reachable: true,
+            ip: ip.to_string(),
+            country: country.to_string(),
+            country_code: if country.contains("中国") {
+                "CN".into()
+            } else {
+                "".into()
+            },
+            flag: if country.contains("中国") {
+                "🇨🇳".into()
+            } else {
+                "🌐".into()
+            },
+            region: region.to_string(),
+            city: city.to_string(),
+            isp: isp.to_string(),
+            source: "IPIP 国内直连".into(),
+            detail: format_geo_summary(country, region, city, isp),
+        })
+    };
+
+    let f_ua = async {
+        let resp = client
+            .get("https://ip.useragentinfo.com/json")
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let v = resp.json::<Value>().await.ok()?;
+        let ip = v.get("ip").and_then(|x| x.as_str())?.trim();
+        if ip.is_empty() {
+            return None;
+        }
+        let country = v.get("country").and_then(|x| x.as_str()).unwrap_or("中国");
+        let province = v.get("province").and_then(|x| x.as_str()).unwrap_or("");
+        let city = v.get("city").and_then(|x| x.as_str()).unwrap_or("");
+        let isp = v.get("isp").and_then(|x| x.as_str()).unwrap_or("");
+        let code = v.get("short_name").and_then(|x| x.as_str()).unwrap_or("CN");
+        Some(IpGeoInfo {
+            reachable: true,
+            ip: ip.to_string(),
+            country: country.to_string(),
+            country_code: code.to_uppercase(),
+            flag: country_code_to_flag(code),
+            region: province.to_string(),
+            city: city.to_string(),
+            isp: isp.to_string(),
+            source: "国内直连探测".into(),
+            detail: format_geo_summary(country, province, city, isp),
+        })
+    };
+
+    let (r_ipip, r_ua) = tokio::join!(f_ipip, f_ua);
+    if let Some(info) = r_ipip.or(r_ua) {
+        return info;
+    }
+
+    IpGeoInfo {
+        reachable: false,
+        detail: "暂未能获取国内直连出口地址（可能当前由外部虚拟网卡接管或网络超时）".into(),
+        ..Default::default()
+    }
+}
+
+async fn fetch_effective_geo_ip(client: &reqwest::Client) -> IpGeoInfo {
+    let f_ipwho = async {
+        let resp = client.get("https://ipwho.is/?lang=zh-CN").send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let v = resp.json::<Value>().await.ok()?;
+        let ok = v.get("success").and_then(|x| x.as_bool()).unwrap_or(true);
+        let ip = v.get("ip").and_then(|x| x.as_str())?.trim();
+        if !ok || ip.is_empty() {
+            return None;
+        }
+        let country = v.get("country").and_then(|x| x.as_str()).unwrap_or("");
+        let code = v.get("country_code").and_then(|x| x.as_str()).unwrap_or("");
+        let region = v.get("region").and_then(|x| x.as_str()).unwrap_or("");
+        let city = v.get("city").and_then(|x| x.as_str()).unwrap_or("");
+        let isp = v
+            .get("connection")
+            .and_then(|c| c.get("isp").or_else(|| c.get("org")))
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        Some(IpGeoInfo {
+            reachable: true,
+            ip: ip.to_string(),
+            country: country.to_string(),
+            country_code: code.to_uppercase(),
+            flag: country_code_to_flag(code),
+            region: region.to_string(),
+            city: city.to_string(),
+            isp: isp.to_string(),
+            source: "ipwho.is".into(),
+            detail: format_geo_summary(country, region, city, isp),
+        })
+    };
+
+    let f_ipsb = async {
+        let resp = client.get("https://api.ip.sb/geoip").send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let v = resp.json::<Value>().await.ok()?;
+        let ip = v.get("ip").and_then(|x| x.as_str())?.trim();
+        if ip.is_empty() {
+            return None;
+        }
+        let country = v.get("country").and_then(|x| x.as_str()).unwrap_or("");
+        let code = v.get("country_code").and_then(|x| x.as_str()).unwrap_or("");
+        let region = v.get("region").and_then(|x| x.as_str()).unwrap_or("");
+        let city = v.get("city").and_then(|x| x.as_str()).unwrap_or("");
+        let isp = v
+            .get("isp")
+            .or_else(|| v.get("organization"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        Some(IpGeoInfo {
+            reachable: true,
+            ip: ip.to_string(),
+            country: country.to_string(),
+            country_code: code.to_uppercase(),
+            flag: country_code_to_flag(code),
+            region: region.to_string(),
+            city: city.to_string(),
+            isp: isp.to_string(),
+            source: "ip.sb".into(),
+            detail: format_geo_summary(country, region, city, isp),
+        })
+    };
+
+    let (r_who, r_sb) = tokio::join!(f_ipwho, f_ipsb);
+    if let Some(info) = r_who.or(r_sb) {
+        return info;
+    }
+
+    IpGeoInfo {
+        reachable: false,
+        detail: "当前出口暂不可达，请确认网络或代理连接正常后重试".into(),
+        ..Default::default()
+    }
+}
+
+async fn fetch_cloudflare_trace(client: &reqwest::Client) -> (Option<String>, Option<String>) {
+    if let Ok(resp) = client
+        .get("https://www.cloudflare.com/cdn-cgi/trace")
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(text) = resp.text().await {
+                let mut ip = None;
+                let mut loc = None;
+                for line in text.lines() {
+                    if let Some(v) = line.strip_prefix("ip=") {
+                        ip = Some(v.trim().to_string());
+                    } else if let Some(v) = line.strip_prefix("loc=") {
+                        loc = Some(v.trim().to_uppercase());
+                    }
+                }
+                return (ip, loc);
+            }
+        }
+    }
+    (None, None)
+}
+
+async fn fetch_dns_exit(client: &reqwest::Client) -> Option<(String, String)> {
+    let nonce: u32 = rand::random();
+    let url = format!("https://{}.edns.ip-api.com/json", nonce);
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let v: Value = resp.json().await.ok()?;
+    let dns = v.get("dns")?;
+    let ip = dns.get("ip").and_then(|x| x.as_str())?.trim().to_string();
+    let geo = dns
+        .get("geo")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Some((ip, geo))
+}
+
+fn evaluate_dns_leak(
+    raw: Option<(String, String)>,
+    effective_ip: &IpGeoInfo,
+    proxy_active: bool,
+) -> DnsLeakInfo {
+    let Some((resolver_ip, resolver_location)) = raw else {
+        return DnsLeakInfo {
+            checked: false,
+            resolver_ip: String::new(),
+            resolver_location: String::new(),
+            status: "unknown".into(),
+            summary: "暂未获取到远程域名解析出口信息".into(),
+        };
+    };
+
+    let loc_lower = resolver_location.to_lowercase();
+    let dns_in_china = loc_lower.contains("china") || loc_lower.contains("中国");
+    let exit_overseas = effective_ip.reachable
+        && !effective_ip.country_code.is_empty()
+        && effective_ip.country_code != "CN";
+
+    if proxy_active && exit_overseas && dns_in_china {
+        DnsLeakInfo {
+            checked: true,
+            resolver_ip,
+            resolver_location: resolver_location.clone(),
+            status: "warning".into(),
+            summary: format!(
+                "当前网页出口在海外，但域名解析出口位于国内（{}）",
+                resolver_location
+            ),
+        }
+    } else {
+        DnsLeakInfo {
+            checked: true,
+            resolver_ip,
+            resolver_location: resolver_location.clone(),
+            status: "safe".into(),
+            summary: format!(
+                "域名解析出口正常：{}",
+                if resolver_location.is_empty() {
+                    "与当前出口一致"
+                } else {
+                    &resolver_location
+                }
+            ),
+        }
+    }
+}
+
+fn format_geo_summary(country: &str, region: &str, city: &str, isp: &str) -> String {
+    let mut parts = Vec::new();
+    for s in [country, region, city] {
+        let t = s.trim();
+        if !t.is_empty() && !parts.iter().any(|p: &String| p == t) {
+            parts.push(t.to_string());
+        }
+    }
+    let loc = parts.join(" ");
+    if !isp.trim().is_empty() {
+        format!("{} · {}", loc, isp.trim())
+    } else if !loc.is_empty() {
+        loc
+    } else {
+        "已识别位置".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_proxy_port_and_flags() {
+        assert_eq!(parse_proxy_port("127.0.0.1:10808"), Some(10808));
+        assert_eq!(
+            parse_proxy_port("http=127.0.0.1:7897;https=127.0.0.1:7897"),
+            Some(7897)
+        );
+        assert_eq!(parse_proxy_port(""), None);
+        assert_eq!(country_code_to_flag("JP"), "🇯🇵");
+        assert_eq!(country_code_to_flag("US"), "🇺🇸");
+        assert_eq!(country_code_to_flag("CN"), "🇨🇳");
+    }
+}
