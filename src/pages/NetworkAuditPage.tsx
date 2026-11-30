@@ -14,7 +14,7 @@ import { StatusPill } from "../components/StatusPill";
 import { useAppStore } from "../stores/useAppStore";
 import { formatDateTime } from "../utils/format";
 
-export function NetworkAuditPage() {
+export function NetworkAuditPage({ onHome = false }: { onHome?: boolean }) {
   const envReport = useAppStore((s) => s.envReport);
   const webrtcReport = useAppStore((s) => s.webrtcReport);
   const inspecting = useAppStore((s) => s.loading.inspectingEnv);
@@ -24,12 +24,12 @@ export function NetworkAuditPage() {
   // 首次进入页面只自动检测一次（失败不会无限重试，不再一直转圈和弹错误）
   const hasAutoCheckedRef = useRef(false);
   useEffect(() => {
-    if (hasAutoCheckedRef.current) return;
+    if (onHome || hasAutoCheckedRef.current) return;
     hasAutoCheckedRef.current = true;
     if (!envReport && !inspecting) {
       void runFullEnvCheck();
     }
-  }, []);
+  }, [onHome]);
 
   const handleCopyIp = async (ip: string) => {
     if (!ip) return;
@@ -45,10 +45,10 @@ export function NetworkAuditPage() {
     : "";
 
   return (
-    <div className="space-y-6">
+    <div className={onHome ? "hig-card p-4 space-y-3" : "space-y-6"}>
       {/* 顶部标题与刷新检测按钮 */}
       <div className="flex items-start justify-between gap-4 flex-wrap">
-        <h2 className="text-base font-semibold">本次检查</h2>
+        <div><h2 className="text-base font-semibold">检查网络</h2><p className="text-xs text-ink-secondary mt-1">查看 WinGate 的网络出口。要验证 Edge，请在 Edge 里重新打开查 IP 的网页。</p></div>
 
         <button
           type="button"
@@ -61,10 +61,11 @@ export function NetworkAuditPage() {
           ) : (
             <RefreshCw className="w-4 h-4" strokeWidth={1.75} />
           )}
-          {inspecting ? "正在检查…" : "重新检测"}
+          {inspecting ? "正在检查…" : envReport || webrtcReport ? "重新检测" : "开始检查"}
         </button>
       </div>
 
+      {(!onHome || inspecting || envReport || webrtcReport) && <>
       {/* 当前出口状态简条（不再重复堆叠总览页的接管开关） */}
       <section className="hig-card px-5 py-4 flex items-center justify-between gap-4 flex-wrap">
         <div className="space-y-1 min-w-0">
@@ -466,6 +467,7 @@ export function NetworkAuditPage() {
           </div>
         </section>
       )}
+      </>}
     </div>
   );
 }

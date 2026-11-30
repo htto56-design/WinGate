@@ -31,6 +31,7 @@ const defaultSettings: AppSettings = {
   directAppWhitelistEnabled: true,
   bypassWechat: true,
   bypassQq: true,
+  bypassEdge: true,
   customDirectProcesses: [],
 };
 
@@ -181,7 +182,7 @@ interface AppStoreState {
   updateSettings: (
     patch: Partial<AppSettings>,
     toastMessage?: string
-  ) => Promise<void>;
+  ) => Promise<boolean>;
 }
 
 export const useAppStore = create<AppStoreState>((set, get) => ({
@@ -642,7 +643,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     set({ settings: next });
     if (!isTauriRuntime()) {
       if (toastMessage) get().pushToast("success", toastMessage);
-      return;
+      return true;
     }
     try {
       const saved = await api.settingsUpdate(next);
@@ -654,10 +655,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         },
       });
       get().pushToast("success", toastMessage || "设置已保存");
+      return true;
     } catch (err) {
       set({ settings: prev });
       applyThemeToDocument(prev.theme);
       get().pushToast("error", String(err));
+      return false;
     }
   },
 }));

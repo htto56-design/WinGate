@@ -13,6 +13,7 @@ export interface AppSettings {
   directAppWhitelistEnabled: boolean;
   bypassWechat: boolean;
   bypassQq: boolean;
+  bypassEdge: boolean;
   customDirectProcesses: string[];
 }
 

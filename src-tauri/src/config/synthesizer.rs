@@ -71,12 +71,11 @@ pub fn sanitize_process_name(raw: &str) -> String {
         .next()
         .unwrap_or("")
         .trim();
-    let cleaned: String = base
-        .chars()
-        .filter(|c| !matches!(c, ',' | '\r' | '\n' | '\t' | ';' | '|'))
-        .take(80)
-        .collect();
-    cleaned.trim().to_string()
+    if base.is_empty() || base.encode_utf16().count() > 255 ||
+        base.chars().any(|c| c.is_control() || r#"<>:"|?*,"#.contains(c)) {
+        return String::new();
+    }
+    base.to_string()
 }
 
 /// 根据设置汇总所有需要强制走本地宽带直连的进程名列表（不走任何代理）
@@ -84,6 +83,7 @@ pub fn collect_direct_whitelist_processes(
     enabled: bool,
     bypass_wechat: bool,
     bypass_qq: bool,
+    bypass_edge: bool,
     custom: &[String],
 ) -> Vec<String> {
     if !enabled {
@@ -113,6 +113,7 @@ pub fn collect_direct_whitelist_processes(
             push_unique(p);
         }
     }
+    if bypass_edge { push_unique("msedge.exe"); }
     for p in custom {
         push_unique(p);
     }
@@ -141,6 +142,7 @@ pub struct SynthesisParams {
 /// 强制接管本机已有代理端口（如 v2rayN 10808）的虚拟网卡合成参数
 #[derive(Debug, Clone)]
 pub struct ForcePortTakeoverParams {
+    pub use_system_proxy: bool,
     pub target_port: u16,
     /// "socks5" 或 "http"
     pub target_protocol: String,
@@ -645,24 +647,21 @@ pub fn synthesize_force_port_takeover_yaml(params: &ForcePortTakeoverParams) -> 
         .filter(|s| !s.is_empty())
         .is_some();
 
-    if let Some(iface) = params
-        .physical_interface
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(iface) = params.physical_interface.as_deref().filter(|s| !params.use_system_proxy && !s.trim().is_empty()) {
         root.insert("interface-name".into(), Value::String(iface.to_string()));
     }
 
-    root.insert(
-        "dns".into(),
-        Value::Mapping(build_takeover_dns_map(
-            params.dns_port,
-            params.bypass_wechat_dns,
-            params.bypass_qq_dns,
-        )),
-    );
-    root.insert("tun".into(), Value::Mapping(build_takeover_tun_map(!has_iface)));
+    if !params.use_system_proxy {
+        root.insert(
+            "dns".into(),
+            Value::Mapping(build_takeover_dns_map(
+                params.dns_port,
+                params.bypass_wechat_dns,
+                params.bypass_qq_dns,
+            )),
+        );
+        root.insert("tun".into(), Value::Mapping(build_takeover_tun_map(!has_iface)));
+    }
 
     let mut proxy = Mapping::new();
     proxy.insert("name".into(), Value::String(proxy_name.into()));
@@ -677,7 +676,19 @@ pub fn synthesize_force_port_takeover_yaml(params: &ForcePortTakeoverParams) -> 
     if proto == "socks5" {
         proxy.insert("udp".into(), Value::Bool(true));
     }
-    root.insert("proxies".into(), Value::Sequence(vec![Value::Mapping(proxy)]));
+    let mut outbounds = vec![Value::Mapping(proxy)];
+    let direct_target = if params.use_system_proxy {
+        let iface = params.physical_interface.as_deref().filter(|s| !s.trim().is_empty())
+            .context("未找到可用于直连的无线或有线网卡")?;
+        let mut direct = Mapping::new();
+        direct.insert("name".into(), "本地宽带".into());
+        direct.insert("type".into(), "direct".into());
+        direct.insert("ip-version".into(), "ipv4".into());
+        direct.insert("interface-name".into(), iface.into());
+        outbounds.push(Value::Mapping(direct));
+        "本地宽带"
+    } else { "DIRECT" };
+    root.insert("proxies".into(), Value::Sequence(outbounds));
 
     let mut rules: Vec<Value> = Vec::new();
     // 1. 严防路由死循环：目标端口占用程序及常见代理核心直出真实物理网卡
@@ -709,7 +720,7 @@ pub fn synthesize_force_port_takeover_yaml(params: &ForcePortTakeoverParams) -> 
         }
     }
     for proc_name in bypass_procs {
-        rules.push(Value::String(format!("PROCESS-NAME,{},DIRECT", proc_name)));
+        rules.push(Value::String(format!("PROCESS-NAME,{proc_name},{direct_target}")));
     }
 
     // 3. 保留本机回环与局域网内网访问
@@ -985,7 +996,7 @@ mod tests {
             force_tun: false,
             physical_interface: None,
             dns_port: 1053,
-            direct_whitelist_processes: collect_direct_whitelist_processes(true, true, true, &[]),
+            direct_whitelist_processes: collect_direct_whitelist_processes(true, true, true, true, &[]),
             bypass_wechat_dns: true,
             bypass_qq_dns: true,
         }
@@ -1061,6 +1072,30 @@ proxies:
     }
 
     #[test]
+    fn external_tun_uses_a_physical_ipv4_outbound_for_edge_only_when_selected() {
+        let mut p = ForcePortTakeoverParams {
+            use_system_proxy: true, target_port: 10808, target_protocol: "socks5".into(),
+            owner_process_name: None, physical_interface: Some("WLAN".into()), mixed_port: 7897,
+            controller_port: 19090, controller_secret: "test".into(), dns_port: 1053,
+            direct_whitelist_processes: collect_direct_whitelist_processes(true, false, false, true, &[]),
+            bypass_wechat_dns: false, bypass_qq_dns: false,
+        };
+        let yaml: Value = serde_yaml::from_str(&synthesize_force_port_takeover_yaml(&p).unwrap()).unwrap();
+        assert!(yaml.get("tun").is_none());
+        assert!(yaml.get("interface-name").is_none());
+        let direct = &yaml["proxies"][1];
+        assert_eq!(direct["interface-name"].as_str(), Some("WLAN"));
+        assert_eq!(direct["ip-version"].as_str(), Some("ipv4"));
+        let rules = yaml["rules"].as_sequence().unwrap();
+        assert!(rules.iter().any(|r| r.as_str() == Some("PROCESS-NAME,msedge.exe,本地宽带")));
+        assert_eq!(rules.last().unwrap().as_str(), Some("MATCH,本地强接管出口"));
+        p.direct_whitelist_processes.clear();
+        assert!(!synthesize_force_port_takeover_yaml(&p).unwrap().contains("msedge.exe"));
+        p.physical_interface = None;
+        assert!(synthesize_force_port_takeover_yaml(&p).is_err());
+    }
+
+    #[test]
     fn test_force_port_takeover_yaml_passes_real_mihomo_validation() {
         let resources_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
         let mihomo_bin = resources_dir.join("mihomo.exe");
@@ -1072,9 +1107,11 @@ proxies:
             true,
             true,
             true,
+            true,
             &["C:\\Apps\\baidunetdisk.exe".into()],
         );
         let yaml = synthesize_force_port_takeover_yaml(&ForcePortTakeoverParams {
+            use_system_proxy: false,
             target_port: 10808,
             target_protocol: "socks5".into(),
             owner_process_name: Some("v2rayN.exe".into()),

@@ -12,6 +12,8 @@ const DEFAULT_PROXY_OVERRIDE: &str = "localhost;*.localhost;tauri.localhost;127.
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct SystemProxyState {
+    #[serde(default)]
+    pub flags: Option<u32>,
     pub enabled: bool,
     pub server: String,
     pub override_list: String,
@@ -41,6 +43,7 @@ pub fn read_system_proxy() -> Result<SystemProxyState> {
     let override_list: String = key.get_value("ProxyOverride").unwrap_or_default();
 
     Ok(SystemProxyState {
+        flags: None,
         enabled: enabled != 0,
         server,
         override_list,
@@ -132,13 +135,9 @@ pub fn restore_system_proxy(prev: &SystemProxyState) -> Result<()> {
     let flag: u32 = if prev.enabled { 1 } else { 0 };
     key.set_value("ProxyEnable", &flag)
         .context("恢复系统代理启用状态失败")?;
-    if !prev.server.trim().is_empty() {
-        let _ = key.set_value("ProxyServer", &prev.server);
-    }
-    if !prev.override_list.trim().is_empty() {
-        let _ = key.set_value("ProxyOverride", &prev.override_list);
-    }
-
+    key.set_value("ProxyServer", &prev.server)?;
+    key.set_value("ProxyOverride", &prev.override_list)?;
+    if let Some(flags) = prev.flags { connection_flags(Some(flags))?; }
     notify_internet_settings_changed();
     Ok(())
 }

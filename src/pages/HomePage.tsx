@@ -1,7 +1,10 @@
 import { useState } from "react";
-import { ArrowUpRight, Globe2, Laptop, Route, SlidersHorizontal } from "lucide-react";
+import { Globe2, Laptop, Route } from "lucide-react";
 import { ToggleSwitch } from "../components/ToggleSwitch";
 import { isTauriRuntime } from "../api/tauri";
+import { ForceTakeoverCard } from "../components/ForceTakeoverCard";
+import { DirectWhitelistCard } from "../components/DirectWhitelistCard";
+import { NetworkAuditPage } from "./NetworkAuditPage";
 import { MetricStrip } from "../components/MetricStrip";
 import { SpeedChart } from "../components/SpeedChart";
 import { useAppStore } from "../stores/useAppStore";
@@ -45,15 +48,13 @@ export function HomePage() {
   const direct = useAppStore((s) => s.gateway.directMode);
   const busy = useAppStore((s) => s.loading.togglingDirect || s.loading.togglingGateway || s.loading.togglingTakeover || s.loading.switchingMode);
   const toggleDirect = useAppStore((s) => s.toggleDirect);
-  const navigate = useAppStore((s) => s.setNavTab);
-  const label = loading ? "正在读取状态" : direct ? "已开启一键直连" : status === "error" ? "代理连接异常" : status === "starting" ? "代理正在连接" : takeover ? "正在使用全机代理" : enabled ? "正在使用订阅代理" : "WinGate 代理已关闭";
+  const label = loading ? "正在读取状态" : direct ? "已开启一键直连" : status === "error" ? "代理连接异常" : status === "starting" ? "代理正在连接" : takeover ? "WinGate 正在分流" : enabled ? "正在使用订阅代理" : "WinGate 代理已关闭";
 
   return (
     <div className="overview-stack">
       <section className="route-hero">
         <div className="route-copy"><span className="route-label"><Route size={14} /> 当前上网方式</span>
           <h2>{label}</h2>
-          <button type="button" onClick={() => navigate("proxy")}><SlidersHorizontal size={14} /> 管理电脑代理 <ArrowUpRight size={14} /></button>
         </div>
         <div className="route-map" aria-hidden="true">
           <span><Laptop size={24} />电脑</span><i />
@@ -71,6 +72,11 @@ export function HomePage() {
           <ToggleSwitch checked={direct} onChange={async (next) => setRestoreFailed(!(await toggleDirect(next)) && !next)} disabled={loading || busy || !isTauriRuntime()} ariaLabel="一键直连" />
         </div>
       </section>
+      <div className="grid grid-cols-1 min-[1080px]:grid-cols-2 gap-3 items-start">
+        <ForceTakeoverCard />
+        <DirectWhitelistCard />
+      </div>
+      <NetworkAuditPage onHome />
       <HomeSpeedSection />
     </div>
   );

@@ -1,11 +1,14 @@
 import { useMemo, useState } from "react";
-import { Check, MessageCircle, Plus, Split, X } from "lucide-react";
+import { Check, FolderOpen, Plus, Split, X } from "lucide-react";
 
+import { open as pickFile } from "@tauri-apps/plugin-dialog";
+import { isTauriRuntime } from "../api/tauri";
 import { useAppStore } from "../stores/useAppStore";
 import { StatusPill } from "./StatusPill";
 import { ToggleSwitch } from "./ToggleSwitch";
 
 const EXCLUDED_SUGGESTION_PROCS = new Set([
+  "msedge.exe",
   "system",
   "svchost.exe",
   "wechat.exe",
@@ -72,286 +75,86 @@ function RunningAppSuggestions({
   );
 }
 
+
+const presets = [
+  { name: "Microsoft Edge", key: "bypassEdge", file: "msedge.exe" },
+  { name: "微信", key: "bypassWechat", file: "WeChat.exe" },
+  { name: "QQ", key: "bypassQq", file: "QQ.exe" },
+] as const;
+
+function programName(raw: string) {
+  const base = raw.trim().replace(/^["'](.*)["']$/, "$1").split(/[\\/]/).pop()?.trim() ?? "";
+  if (!base || /[<>:"|?*,\x00-\x1f]/.test(base) || /[. ]$/.test(base)) return "";
+  if (/^(?:microsoft\s*edge|edge|edge浏览器|微软浏览器)$/i.test(base)) return "msedge.exe";
+  if (base === "微信") return "WeChat.exe";
+  if (/\.(lnk|msi|bat|cmd|dll)$/i.test(base)) return "";
+  const exe = /\.exe$/i.test(base) ? base : base + ".exe";
+  return exe.length <= 255 ? exe : "";
+}
+
 export function DirectWhitelistCard() {
-  const enabled = useAppStore((s) => s.settings.directAppWhitelistEnabled);
-  const bypassWechat = useAppStore((s) => s.settings.bypassWechat);
-  const bypassQq = useAppStore((s) => s.settings.bypassQq);
-  const customList = useAppStore((s) => s.settings.customDirectProcesses);
-  const gatewayEnabled = useAppStore((s) => s.gateway.enabled);
-  const takeoverEnabled = useAppStore((s) => s.forceTakeover.enabled);
-  const updateSettings = useAppStore((s) => s.updateSettings);
-
-  const [showAddBox, setShowAddBox] = useState(false);
-  const [customInput, setCustomInput] = useState("");
-
-  const isCoreRunning = gatewayEnabled || takeoverEnabled;
-  const activeCount =
-    (bypassWechat ? 1 : 0) + (bypassQq ? 1 : 0) + customList.length;
-
-  const handleMasterToggle = (next: boolean) => {
-    const patch =
-      next && !bypassWechat && !bypassQq && customList.length === 0
-        ? {
-            directAppWhitelistEnabled: true,
-            bypassWechat: true,
-            bypassQq: true,
-          }
-        : { directAppWhitelistEnabled: next };
-    const msg = next
-      ? "已开启：微信 / QQ 强制走本地宽带，不走代理"
-      : "已关闭直连白名单";
-    void updateSettings(patch, msg);
+  const settings = useAppStore((s) => s.settings);
+  const running = useAppStore((s) => s.gateway.enabled);
+  const busy = useAppStore((s) => s.loading.bootstrapping);
+  const save = useAppStore((s) => s.updateSettings);
+  const [editing, setEditing] = useState(false);
+  const [input, setInput] = useState("");
+  const [message, setMessage] = useState("");
+  const [saving, setSaving] = useState(false);
+  const enabled = settings.directAppWhitelistEnabled;
+  const list = settings.customDirectProcesses;
+  const persist = async (patch: Partial<typeof settings>, notice: string) => {
+    setSaving(true);
+    try { return await save(patch, notice); } finally { setSaving(false); }
   };
-
-  const handleToggleWechat = () => {
-    if (!enabled) {
-      void updateSettings(
-        { directAppWhitelistEnabled: true, bypassWechat: true },
-        "微信已设为强制不走代理"
-      );
-      return;
+  const add = async (raw: string) => {
+    const name = programName(raw);
+    if (!name) { setMessage("请输入程序文件名，或点击「选择 EXE」找到实际使用的程序。"); return; }
+    const preset = presets.find((p) => p.file.toLowerCase() === name.toLowerCase());
+    const exists = list.some((p) => p.toLowerCase() === name.toLowerCase());
+    if (enabled && (preset ? settings[preset.key] : exists)) {
+      setMessage(name + " 已在直连名单中。"); return;
     }
-    const next = !bypassWechat;
-    void updateSettings(
-      { bypassWechat: next },
-      next ? "微信已设为强制不走代理" : "已取消微信的强制直连"
-    );
+    const patch = preset ? { [preset.key]: true } : { customDirectProcesses: exists ? list : [...list, name] };
+    if (await persist({ ...patch, directAppWhitelistEnabled: true }, "已保存直连规则：" + name)) {
+      setInput(""); setMessage(""); setEditing(false);
+    } else { setMessage("保存失败，输入已保留。请查看错误提示后重试。"); }
   };
-
-  const handleToggleQq = () => {
-    if (!enabled) {
-      void updateSettings(
-        { directAppWhitelistEnabled: true, bypassQq: true },
-        "QQ 已设为强制不走代理"
-      );
-      return;
-    }
-    const next = !bypassQq;
-    void updateSettings(
-      { bypassQq: next },
-      next ? "QQ 已设为强制不走代理" : "已取消 QQ 的强制直连"
-    );
+  const choose = async () => {
+    try {
+      const path = await pickFile({ multiple: false, directory: false, filters: [{ name: "Windows 程序", extensions: ["exe"] }] });
+      if (typeof path === "string") { setInput(path); await add(path); }
+    } catch (e) { setMessage(String(e)); }
   };
-
-  const handleAddCustom = (rawName?: string) => {
-    const trimmed = (rawName ?? customInput).trim();
-    if (!trimmed) return;
-    const normalized = trimmed.toLowerCase().endsWith(".exe")
-      ? trimmed
-      : `${trimmed}.exe`;
-    if (customList.some((p) => p.toLowerCase() === normalized.toLowerCase())) {
-      setCustomInput("");
-      return;
-    }
-    setCustomInput("");
-    setShowAddBox(false);
-    void updateSettings(
-      {
-        directAppWhitelistEnabled: true,
-        customDirectProcesses: [...customList, normalized],
-      },
-      `已将 ${normalized} 设为不走代理`
-    );
-  };
-
-  const handleRemoveCustom = (target: string) => {
-    void updateSettings(
-      { customDirectProcesses: customList.filter((p) => p !== target) },
-      `已移除 ${target}`
-    );
-  };
-
-  const wechatActive = enabled && bypassWechat;
-  const qqActive = enabled && bypassQq;
-
   return (
-    <section
-      className={`hig-card p-4 flex flex-col justify-between gap-3 h-full transition-colors ${
-        enabled && activeCount > 0 && isCoreRunning
-          ? "border-[var(--status-green)]/45 bg-[var(--status-green-soft)]/15"
-          : ""
-      }`}
-    >
-      <div className="space-y-3">
-        {/* 头部：标题 + 状态 + 总开关 */}
-        <div className="flex items-start justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div
-              className={`w-9 h-9 rounded-control flex items-center justify-center shrink-0 ${
-                enabled && activeCount > 0
-                  ? "bg-[var(--status-green-soft)] text-[var(--status-green)]"
-                  : "bg-sidebar text-ink-secondary"
-              }`}
-            >
-              <Split className="w-[18px] h-[18px]" strokeWidth={1.75} />
-            </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                <h2 className="text-[15px] font-semibold text-ink">
-                  选择直接联网的软件
-                </h2>
-                {enabled && activeCount > 0 ? (
-                  <StatusPill tone={isCoreRunning ? "green" : "blue"} dot>
-                    {isCoreRunning ? "生效中" : "已开启"}
-                  </StatusPill>
-                ) : (
-                  <StatusPill tone="neutral" dot>
-                    已关闭
-                  </StatusPill>
-                )}
-              </div>
-              <p className="text-[12px] text-ink-secondary mt-0.5">
-                勾选的软件会使用本地网络。可在下方添加其他软件。
-              </p>
-            </div>
-          </div>
-
-          <ToggleSwitch
-            checked={enabled}
-            onChange={handleMasterToggle}
-            ariaLabel="启用直连软件规则"
-          />
+    <section className="hig-card p-4">
+      <fieldset disabled={busy || saving} className="space-y-3 min-w-0">
+        <div className="flex items-center justify-between gap-3">
+          <div><h2 className="font-semibold flex items-center gap-2"><Split size={17} />指定软件走本地网络</h2>
+            <p className="text-xs text-ink-secondary mt-1">选中的软件使用本地宽带，其他软件沿用代理线路。</p></div>
+          <ToggleSwitch checked={enabled} onChange={(next) => void persist({directAppWhitelistEnabled: next}, next ? "已启用直连名单" : "已暂停直连名单")} ariaLabel="启用直连软件规则" />
         </div>
-
-        {/* 微信 / QQ 双大号快捷选择 */}
-        <div className="grid grid-cols-2 gap-2.5">
-          <button
-            type="button"
-            onClick={handleToggleWechat}
-            className={`px-3 py-2.5 rounded-control border text-left transition-all cursor-pointer flex items-center justify-between gap-2 ${
-              wechatActive
-                ? "border-[var(--status-green)]/55 bg-[var(--status-green-soft)]/35 text-ink"
-                : "border-hairline bg-sidebar/70 text-ink-secondary hover:border-[var(--accent)]/50 hover:text-ink"
-            }`}
-          >
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5 text-[13px] font-medium text-ink">
-                <MessageCircle
-                  className={`w-3.5 h-3.5 shrink-0 ${
-                    wechatActive
-                      ? "text-[var(--status-green)]"
-                      : "text-ink-secondary"
-                  }`}
-                  strokeWidth={1.75}
-                />
-                <span>微信</span>
-              </div>
-              <div className="text-[11px] text-ink-secondary mt-0.5 truncate">
-                含新版微信与小程序
-              </div>
-            </div>
-            <span
-              className={`w-5 h-5 rounded-full flex items-center justify-center shrink-0 transition-colors ${
-                wechatActive
-                  ? "bg-[var(--status-green)] text-white"
-                  : "border border-hairline bg-surface"
-              }`}
-            >
-              {wechatActive && <Check className="w-3 h-3" strokeWidth={2.5} />}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={handleToggleQq}
-            className={`px-3 py-2.5 rounded-control border text-left transition-all cursor-pointer flex items-center justify-between gap-2 ${
-              qqActive
-                ? "border-[var(--status-green)]/55 bg-[var(--status-green-soft)]/35 text-ink"
-                : "border-hairline bg-sidebar/70 text-ink-secondary hover:border-[var(--accent)]/50 hover:text-ink"
-            }`}
-          >
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5 text-[13px] font-medium text-ink">
-                <MessageCircle
-                  className={`w-3.5 h-3.5 shrink-0 ${
-                    qqActive
-                      ? "text-[var(--status-green)]"
-                      : "text-ink-secondary"
-                  }`}
-                  strokeWidth={1.75}
-                />
-                <span>QQ</span>
-              </div>
-              <div className="text-[11px] text-ink-secondary mt-0.5 truncate">
-                含新版 QQ 与 TIM
-              </div>
-            </div>
-            <span
-              className={`w-5 h-5 rounded-full flex items-center justify-center shrink-0 transition-colors ${
-                qqActive
-                  ? "bg-[var(--status-green)] text-white"
-                  : "border border-hairline bg-surface"
-              }`}
-            >
-              {qqActive && <Check className="w-3 h-3" strokeWidth={2.5} />}
-            </span>
-          </button>
+        <div className="grid grid-cols-3 gap-2">
+          {presets.map(({ name, key }) => {
+            const checked = enabled && settings[key];
+            return <button type="button" key={key} aria-pressed={checked} onClick={() => void persist({ directAppWhitelistEnabled: true, [key]: !checked }, name + (checked ? " 已移出直连名单" : " 已加入直连名单"))}
+              className={"rounded-control border px-2 py-2 text-xs flex items-center justify-center gap-1 " + (checked ? "border-accent bg-[var(--accent-soft)] text-ink" : "border-hairline text-ink-secondary")}>
+              {checked && <Check size={13} />}{name}</button>;
+          })}
         </div>
-      </div>
-
-      {/* 底部：其他自定义不走代理的软件 */}
-      <div className="space-y-2 pt-2.5 border-t border-hairline">
-        <div className="flex items-center justify-between gap-2 flex-wrap">
-          <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-            {customList.map((proc) => (
-              <span
-                key={proc}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-pill text-[11px] border bg-sidebar border-hairline text-ink"
-              >
-                <span className="max-w-[120px] truncate">{proc}</span>
-                <button
-                  type="button"
-                  onClick={() => handleRemoveCustom(proc)}
-                  className="text-ink-secondary hover:text-[var(--status-red)]"
-                  aria-label={`移除 ${proc}`}
-                >
-                  <X className="w-3 h-3" strokeWidth={2} />
-                </button>
-              </span>
-            ))}
-
-            <button
-              type="button"
-              onClick={() => setShowAddBox((v) => !v)}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-pill text-[11px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)] transition-colors cursor-pointer"
-            >
-              <Plus className="w-3 h-3" strokeWidth={2} />
-              <span>{showAddBox ? "收起" : "添加其他软件"}</span>
-            </button>
-          </div>
+        <div className="flex flex-wrap gap-2">{list.map(p => <button key={p} type="button" aria-label={"移除 " + p}
+          onClick={() => void persist({ customDirectProcesses: list.filter(v => v !== p) }, "已移除 " + p)}
+          className="inline-flex items-center gap-1 text-xs border border-hairline px-2 py-1 rounded-control">{p}<X size={12}/></button>)}
+          <button type="button" className="text-accent inline-flex items-center gap-1 text-xs py-1" onClick={() => {setEditing(!editing);setMessage("");}}><Plus size={13}/>{editing ? "收起" : "添加其他软件"}</button>
         </div>
-
-        {showAddBox && (
-          <div className="space-y-2 pt-1">
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                handleAddCustom();
-              }}
-              className="flex items-center gap-1.5"
-            >
-              <input
-                type="text"
-                value={customInput}
-                onChange={(e) => setCustomInput(e.target.value)}
-                placeholder="输入软件文件名，例如 baidunetdisk.exe"
-                className="flex-1 min-w-0 px-2.5 py-1 rounded-control bg-canvas border border-hairline text-[12px] text-ink focus:outline-none focus:border-[var(--accent)]"
-              />
-              <button
-                type="submit"
-                className="shrink-0 px-2.5 py-1 rounded-control bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium transition-colors"
-              >
-                添加
-              </button>
-            </form>
-
-            <RunningAppSuggestions
-              customList={customList}
-              onPick={(name) => handleAddCustom(name)}
-            />
-          </div>
-        )}
-      </div>
+        {editing && <div className="space-y-2"><form className="flex flex-wrap items-center gap-2" onSubmit={e => {e.preventDefault();void add(input);}}>
+          <input autoFocus aria-label="程序名称或 EXE 路径" value={input} onChange={e => {setInput(e.target.value);setMessage("");}} placeholder="程序名称或完整 EXE 路径" className="min-w-0 flex-1 border border-hairline rounded-control bg-canvas px-2 py-1.5 text-xs"/>
+          {isTauriRuntime() && <button type="button" onClick={() => void choose()} className="inline-flex items-center gap-1 text-xs text-accent"><FolderOpen size={14}/>选择 EXE</button>}
+          <button type="submit" className="bg-accent text-white px-3 py-1.5 rounded-control text-xs">添加</button>
+        </form><RunningAppSuggestions customList={list} onPick={n => void add(n)} />
+          {message && <p role="status" className="text-xs text-ink-secondary">{message}</p>}</div>}
+        <div><StatusPill tone={enabled && running ? "green" : "neutral"}>{saving ? "正在保存…" : !enabled ? "名单已暂停" : running ? "WinGate 分流中" : "名单已保存 · 开启电脑代理后生效"}</StatusPill></div>
+      </fieldset>
     </section>
   );
 }

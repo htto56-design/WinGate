@@ -118,6 +118,7 @@ impl Database {
                     settings.direct_app_whitelist_enabled = v != "false"
                 }
                 "bypass_wechat" => settings.bypass_wechat = v != "false",
+                "bypass_edge" => settings.bypass_edge = v != "false",
                 "bypass_qq" => settings.bypass_qq = v != "false",
                 "custom_direct_processes" => {
                     if let Ok(list) = serde_json::from_str::<Vec<String>>(&v) {
@@ -127,11 +128,13 @@ impl Database {
                 _ => {}
             }
         }
+        settings.custom_direct_processes.retain(|p| !p.eq_ignore_ascii_case("msedge.exe"));
         Ok(settings)
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
-        let conn = self.conn.lock().expect("数据库锁异常");
+        let mut conn = self.conn.lock().expect("数据库锁异常");
+        let tx = conn.transaction()?;
         let theme_str = match settings.theme {
             ThemeMode::System => "system",
             ThemeMode::Light => "light",
@@ -157,16 +160,18 @@ impl Database {
                 settings.direct_app_whitelist_enabled.to_string(),
             ),
             ("bypass_wechat", settings.bypass_wechat.to_string()),
+            ("bypass_edge", settings.bypass_edge.to_string()),
             ("bypass_qq", settings.bypass_qq.to_string()),
             ("custom_direct_processes", custom_procs_json),
         ];
         for (k, v) in pairs {
-            conn.execute(
+            tx.execute(
                 "INSERT INTO settings (key, value) VALUES (?1, ?2)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 params![k, v],
             )?;
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -445,6 +450,8 @@ mod tests {
         assert!(settings.bypass_qq);
         settings.mixed_port = 7899;
         settings.theme = ThemeMode::Dark;
+        assert!(settings.bypass_edge);
+        settings.bypass_edge = false;
         settings.bypass_qq = false;
         settings.custom_direct_processes = vec!["baidunetdisk.exe".into()];
         db.save_settings(&settings).unwrap();
@@ -455,6 +462,7 @@ mod tests {
         assert!(reloaded.direct_app_whitelist_enabled);
         assert!(reloaded.bypass_wechat);
         assert!(!reloaded.bypass_qq);
+        assert!(!reloaded.bypass_edge);
         assert_eq!(reloaded.custom_direct_processes, vec!["baidunetdisk.exe"]);
 
         let rule = PersonalRule {

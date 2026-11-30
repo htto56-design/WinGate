@@ -87,7 +87,7 @@ pub async fn subscription_import(
     url: String,
 ) -> Result<BootstrapPayload, String> {
     let proxy_port = if *state.enabled.lock().unwrap() {
-        Some(state.settings.lock().unwrap().mixed_port)
+        Some(state.active_mixed_port())
     } else {
         None
     };
@@ -154,7 +154,7 @@ pub async fn subscription_refresh(
     }
 
     let proxy_port = if *state.enabled.lock().unwrap() {
-        Some(state.settings.lock().unwrap().mixed_port)
+        Some(state.active_mixed_port())
     } else {
         None
     };
@@ -459,7 +459,7 @@ pub async fn network_health_check(
     state: State<'_, Arc<AppState>>,
 ) -> Result<HealthCheckReport, String> {
     let running = *state.enabled.lock().unwrap();
-    let port = state.settings.lock().unwrap().mixed_port;
+    let port = state.active_mixed_port();
     Ok(rescue::run_connectivity_health_check(running, port).await)
 }
 
@@ -468,7 +468,7 @@ pub async fn network_env_inspect(
     state: State<'_, Arc<AppState>>,
 ) -> Result<NetworkEnvironmentReport, String> {
     let running = *state.enabled.lock().unwrap();
-    let mixed_port = state.settings.lock().unwrap().mixed_port;
+    let mixed_port = state.active_mixed_port();
     let mut ports = state.telemetry.lock().unwrap().open_ports.clone();
     if ports.is_empty() {
         ports = tokio::task::spawn_blocking(LocalNetMonitor::scan_listen_ports_fast)
@@ -518,7 +518,7 @@ pub async fn ip_geo_lookup(
     ips: Vec<String>,
 ) -> Result<Vec<IpGeoInfo>, String> {
     let running = *state.enabled.lock().unwrap();
-    let mixed_port = state.settings.lock().unwrap().mixed_port;
+    let mixed_port = state.active_mixed_port();
     // 直接复用内存中已加载的离线归属库，不再每次从磁盘重读 7MB 文件
     Ok(security::lookup_ips_geo(ips, running, mixed_port, state.offline_geo.clone()).await)
 }
@@ -576,13 +576,15 @@ pub async fn settings_update(
     state: State<'_, Arc<AppState>>,
     mut settings: AppSettings,
 ) -> Result<AppSettings, String> {
+    let _guard = state.op_lock.lock().await;
     let prev = state.settings.lock().unwrap().clone();
 
     let mut cleaned_custom = Vec::new();
     let mut seen_custom = std::collections::HashSet::new();
     for raw in &settings.custom_direct_processes {
         let clean = crate::config::synthesizer::sanitize_process_name(raw);
-        if !clean.is_empty() && seen_custom.insert(clean.to_lowercase()) {
+        if clean.is_empty() { return Err("请输入有效的 .exe 文件名，或从电脑中选择程序".into()); }
+        if seen_custom.insert(clean.to_lowercase()) {
             cleaned_custom.push(clean);
         }
     }
@@ -599,18 +601,26 @@ pub async fn settings_update(
     let need_reload = settings.mixed_port != prev.mixed_port
         || settings.direct_app_whitelist_enabled != prev.direct_app_whitelist_enabled
         || settings.bypass_wechat != prev.bypass_wechat
+        || settings.bypass_edge != prev.bypass_edge
         || settings.bypass_qq != prev.bypass_qq
         || settings.custom_direct_processes != prev.custom_direct_processes;
 
-    state.db.save_settings(&settings).map_err(map_err)?;
     *state.settings.lock().unwrap() = settings.clone();
-
-    if need_reload {
-        if let Err(err) = state.apply_runtime_policy_change().await {
-            log::warn!("实时重载配置失败: {}", err);
-            return Err(err.to_string());
+    let result = async {
+        if need_reload { state.apply_runtime_policy_change().await?; }
+        state.db.save_settings(&settings)
+    }.await;
+    if let Err(err) = result {
+        *state.settings.lock().unwrap() = prev.clone();
+        if need_reload {
+            if let Err(rollback) = state.apply_runtime_policy_change().await {
+                return Err(format!("保存失败：{err}；重新应用原规则失败：{rollback}"));
+            }
         }
+        if settings.auto_start != prev.auto_start {
+            autostart::set_auto_start(prev.auto_start).map_err(map_err)?;
+        }
+        return Err(err.to_string());
     }
-
     Ok(settings)
 }

@@ -5,7 +5,7 @@ import type { NavTab } from "../types";
 type PageInfo = { title: string; group: string; icon: LucideIcon; description: string; help: string };
 
 export const pages: Record<NavTab, PageInfo> = {
-  home: { title: "网络总览", group: "我的电脑", icon: LayoutDashboard, description: "查看这台电脑的上网方式、实时网速和今日用量。", help: "下载是电脑接收的数据，上传是电脑发出的数据。想知道哪个软件正在用网，打开「流量明细」。" },
+  home: { title: "网络总览", group: "我的电脑", icon: LayoutDashboard, description: "切换代理、指定软件走本地宽带，并检查当前网络出口。", help: "下载是电脑接收的数据，上传是电脑发出的数据。想知道哪个软件正在用网，打开「流量明细」。" },
   devices: { title: "流量明细", group: "我的电脑", icon: Activity, description: "看看哪些软件正在上网，以及它们用了多少流量。", help: "点软件名称可以看连接详情。「开放端口」列出正在等待连接的软件，「网卡」是电脑连接 Wi-Fi 或网线的设备。" },
   proxy: { title: "电脑代理", group: "上网方式", icon: Cable, description: "选择一条代理线路，让这台电脑的软件通过它上网。", help: "电脑上已有代理软件时，先打开它，再选择它显示的端口号。手里有服务商发来的链接或二维码时，可以先到「我的线路」添加，再回来选择它。" },
   subscriptions: { title: "我的线路", group: "上网方式", icon: Globe2, description: "添加服务商提供的链接或二维码，选择要用的上网线路。", help: "一个订阅可以包含多条线路。「更新」向服务商获取最新列表。「测速」显示响应时间，数值越小，通常响应越快。" },

@@ -100,6 +100,8 @@ pub struct AppSettings {
     /// QQ 直连白名单（含 QQ.exe / QQNT.exe / TIM.exe 等）
     #[serde(default = "default_true")]
     pub bypass_qq: bool,
+    #[serde(default = "default_true")]
+    pub bypass_edge: bool,
     /// 用户额外自定义的本地直连程序文件名列表（如 baidunetdisk.exe）
     #[serde(default)]
     pub custom_direct_processes: Vec<String>,
@@ -125,6 +127,7 @@ impl Default for AppSettings {
             direct_app_whitelist_enabled: true,
             bypass_wechat: true,
             bypass_qq: true,
+            bypass_edge: true,
             custom_direct_processes: Vec::new(),
         }
     }

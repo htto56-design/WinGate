@@ -99,6 +99,7 @@ impl AppPaths {
 /// 正在运行的外部代理端口强制接管上下文（用于白名单实时热重载，无需中断接管）
 #[derive(Debug, Clone)]
 struct ActiveExternalTakeoverContext {
+    use_system_proxy: bool,
     target_port: u16,
     target_protocol: String,
     owner_process_name: Option<String>,
@@ -290,6 +291,11 @@ impl AppState {
         }
     }
 
+    pub fn active_mixed_port(&self) -> u16 {
+        let active = self.active_external_takeover.lock().unwrap().as_ref().map(|ctx| ctx.mixed_port);
+        active.unwrap_or_else(|| self.settings.lock().unwrap().mixed_port)
+    }
+
     pub fn api_client(&self) -> MihomoApiClient {
         let ctrl = self.mihomo.lock().unwrap();
         MihomoApiClient::new(ctrl.base_url(), ctrl.secret.clone(), ctrl.http_client())
@@ -342,10 +348,7 @@ impl AppState {
 
         // 2. 记录状态并关闭全部 WinGate 相关子进程
         let was_enabled = *self.enabled.lock().unwrap();
-        let (was_takeover, was_external) = {
-            let ft = self.force_takeover.lock().unwrap();
-            (ft.enabled, ft.target_kind == "external_port")
-        };
+        let was_takeover = self.force_takeover.lock().unwrap().enabled;
 
         *self.enabled.lock().unwrap() = false;
         *self.status.lock().unwrap() = CoreStatus::Paused;
@@ -361,7 +364,7 @@ impl AppState {
 
         // 3. 仅当 WinGate 开启过代理或强接管时恢复网络，避免纯监控退出时触发无谓系统广播
         let saved_proxy = self.saved_sysproxy_before_takeover.lock().unwrap().take();
-        if was_takeover && was_external {
+        if was_takeover {
             if let Some(prev) = saved_proxy {
                 let _ = sysproxy::restore_system_proxy(&prev);
             }
@@ -431,6 +434,7 @@ impl AppState {
             settings.direct_app_whitelist_enabled,
             settings.bypass_wechat,
             settings.bypass_qq,
+            settings.bypass_edge,
             &settings.custom_direct_processes,
         );
 
@@ -623,10 +627,7 @@ impl AppState {
 
     fn stop_gateway_inner(&self, restore_proxy: bool) {
         let was_enabled = *self.enabled.lock().unwrap();
-        let (was_takeover, was_external) = {
-            let ft = self.force_takeover.lock().unwrap();
-            (ft.enabled, ft.target_kind == "external_port")
-        };
+        let was_takeover = self.force_takeover.lock().unwrap().enabled;
         *self.enabled.lock().unwrap() = false;
         *self.status.lock().unwrap() = CoreStatus::Paused;
         *self.active_external_takeover.lock().unwrap() = None;
@@ -637,7 +638,7 @@ impl AppState {
         }
         self.mihomo.lock().unwrap().stop_process();
         let saved_proxy = self.saved_sysproxy_before_takeover.lock().unwrap().take();
-        if restore_proxy && was_takeover && was_external {
+        if restore_proxy && was_takeover {
             if let Some(prev) = saved_proxy {
                 let _ = sysproxy::restore_system_proxy(&prev);
             }
@@ -750,7 +751,10 @@ impl AppState {
             ));
         }
 
-        if let Some(conflict) = LocalNetMonitor::detect_conflict_tun_adapter() {
+        let kind = target_kind.unwrap_or_else(|| self.force_takeover.lock().unwrap().target_kind.clone());
+        let conflict = LocalNetMonitor::detect_conflict_tun_adapter();
+        let use_system_proxy = kind == "external_port" && conflict.is_some();
+        if let Some(conflict) = conflict.filter(|_| !use_system_proxy) {
             return Err(anyhow!(
                 "检测到其他软件已开启虚拟接管（{}）。请先在原软件里关闭它的接管模式（保留代理端口即可），再点此开启。",
                 conflict
@@ -762,12 +766,22 @@ impl AppState {
             return Err(anyhow!("缺少虚拟网卡组件，请确认 resources 文件夹完整"));
         }
 
-        let kind = target_kind.unwrap_or_else(|| self.force_takeover.lock().unwrap().target_kind.clone());
         let port = target_port.unwrap_or_else(|| self.force_takeover.lock().unwrap().target_port);
         let req_proto = target_protocol
             .unwrap_or_else(|| self.force_takeover.lock().unwrap().target_protocol.clone());
 
         let physical_iface = LocalNetMonitor::detect_primary_physical_adapter();
+        anyhow::ensure!(!use_system_proxy || !physical_iface.is_empty(), "未检测到可用的本地宽带网卡");
+        let mut original_proxy = sysproxy::read_system_proxy()?;
+        let flags = sysproxy::connection_flags(None)?;
+        original_proxy.flags = Some(flags);
+        if *self.enabled.lock().unwrap()
+            && original_proxy.server == sysproxy::format_local_proxy_server(self.settings.lock().unwrap().mixed_port)
+        {
+            original_proxy.enabled = false;
+            original_proxy.server.clear();
+            original_proxy.flags = Some(flags & !2);
+        }
         let iface_opt = if physical_iface.is_empty() {
             None
         } else {
@@ -877,10 +891,12 @@ impl AppState {
                 settings.direct_app_whitelist_enabled,
                 settings.bypass_wechat,
                 settings.bypass_qq,
+                settings.bypass_edge,
                 &settings.custom_direct_processes,
             );
 
             let yaml = synthesize_force_port_takeover_yaml(&ForcePortTakeoverParams {
+                use_system_proxy,
                 target_port: port,
                 target_protocol: detected_proto.clone(),
                 owner_process_name: owner_exe.clone(),
@@ -925,6 +941,7 @@ impl AppState {
             }
 
             *self.active_external_takeover.lock().unwrap() = Some(ActiveExternalTakeoverContext {
+                use_system_proxy,
                 target_port: port,
                 target_protocol: detected_proto.clone(),
                 owner_process_name: owner_exe,
@@ -940,19 +957,23 @@ impl AppState {
                 ft.target_port = port;
                 ft.target_protocol = detected_proto.clone();
                 ft.physical_interface = physical_iface;
-                ft.target_label = format!("转发至 {}（端口 {}）", owner_display, port);
+                ft.target_label = if use_system_proxy {
+                    format!("系统代理分流 · {owner_display}（端口 {port}）")
+                } else { format!("转发至 {owner_display}（端口 {port}）") };
             }
         }
 
-        // 开启虚拟网卡接管后暂存并清除原 Windows 系统代理，确保微信/QQ 不会绕过白名单
-        if let Ok(prev_proxy) = sysproxy::read_system_proxy() {
-            if prev_proxy.enabled {
-                let mut saved = self.saved_sysproxy_before_takeover.lock().unwrap();
-                if saved.is_none() {
-                    *saved = Some(prev_proxy);
-                }
-                let _ = sysproxy::clear_system_proxy();
-            }
+        // 外部 TUN 保持运行。让遵循系统代理的软件先经过 WinGate，名单按物理网卡直出。
+        *self.saved_sysproxy_before_takeover.lock().unwrap() = Some(original_proxy);
+        let proxy_change = if use_system_proxy {
+            let entry = self.active_external_takeover.lock().unwrap().as_ref().unwrap().mixed_port;
+            sysproxy::enable_system_proxy(entry).and_then(|_| sysproxy::connection_flags(Some(3)).map(|_| ()))
+        } else {
+            sysproxy::connection_flags(Some(DIRECT_ONLY)).map(|_| ())
+        };
+        if let Err(err) = proxy_change {
+            self.stop_gateway_inner(true);
+            return Err(err.context("切换 Windows 代理入口失败"));
         }
 
         let _ = rescue::flush_system_dns();
@@ -963,8 +984,8 @@ impl AppState {
     }
 
     /// 运行中修改白名单或端口时实时热重载
+    // 调用方在保存设置、重载与回滚期间持有 op_lock。
     pub async fn apply_runtime_policy_change(&self) -> Result<()> {
-        let _guard = self.op_lock.lock().await;
 
         let is_running = *self.enabled.lock().unwrap() && self.mihomo.lock().unwrap().is_alive();
         let ext_ctx = {
@@ -987,9 +1008,11 @@ impl AppState {
                     settings.direct_app_whitelist_enabled,
                     settings.bypass_wechat,
                     settings.bypass_qq,
+                    settings.bypass_edge,
                     &settings.custom_direct_processes,
                 );
                 let yaml = synthesize_force_port_takeover_yaml(&ForcePortTakeoverParams {
+                    use_system_proxy: ctx.use_system_proxy,
                     target_port: ctx.target_port,
                     target_protocol: ctx.target_protocol,
                     owner_process_name: ctx.owner_process_name,
@@ -1016,7 +1039,7 @@ impl AppState {
                         &self.paths.runtime_dir,
                         &runtime_yaml,
                     )?;
-                    let _ = api.wait_until_ready(Duration::from_secs(5)).await;
+                    api.wait_until_ready(Duration::from_secs(5)).await?;
                 }
                 api.close_all_connections().await;
                 let _ = rescue::flush_system_dns();

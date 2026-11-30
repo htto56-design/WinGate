@@ -6,6 +6,7 @@ import { StatusPill } from "./StatusPill";
 
 export function ForceTakeoverCard() {
   const ft = useAppStore((s) => s.forceTakeover);
+  const directMode = useAppStore((s) => s.gateway.directMode);
   const subCount = useAppStore((s) => s.subscriptions.length);
   const activeSubName = useAppStore(
     (s) => s.subscriptions.find((sub) => sub.isActive)?.name || ""
@@ -32,6 +33,7 @@ export function ForceTakeoverCard() {
     }
   }, [ft.targetPort, ft.targetKind, subCount]);
 
+  const conflictBlocks = targetKind === "wingate_sub" && Boolean(ft.conflictAdapter);
   const parsedPort = Number(portInput);
   const invalidPort = targetKind === "external_port" && (!Number.isInteger(parsedPort) || parsedPort < 1024 || parsedPort > 65535);
   const handleToggle = async () => {
@@ -72,7 +74,7 @@ export function ForceTakeoverCard() {
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
                 <h2 className="text-[15px] font-semibold text-ink">
-                  整台电脑使用代理
+                  电脑代理
                 </h2>
                 {ft.enabled ? (
                   <StatusPill tone="green" dot>
@@ -94,9 +96,9 @@ export function ForceTakeoverCard() {
 
           <button
             type="button"
-            disabled={toggling || (!ft.enabled && (invalidPort || Boolean(ft.conflictAdapter)))}
+            disabled={toggling || (!ft.enabled && (invalidPort || conflictBlocks || directMode))}
             title={
-              !ft.enabled && ft.conflictAdapter
+              !ft.enabled && conflictBlocks
                 ? "其他软件正在接管网络，请先在原软件里关闭它的接管模式"
                 : undefined
             }
@@ -119,7 +121,8 @@ export function ForceTakeoverCard() {
                   : "开启中..."
                 : ft.enabled
                 ? "关闭代理"
-                : ft.conflictAdapter
+                : directMode ? "先关闭一键直连"
+                : conflictBlocks
                 ? "请先关原接管"
                 : "开启代理"}
             </span>
@@ -135,8 +138,7 @@ export function ForceTakeoverCard() {
                 strokeWidth={1.75}
               />
               <span className="text-[12px] text-ink leading-snug">
-                检测到其他软件正在接管网络（{ft.conflictAdapter}
-                ）。如需改用本软件接管，先关闭原软件的接管模式即可。
+                {conflictBlocks ? "使用订阅接管前，请先关闭其他软件的虚拟网卡。" : "检测到 " + ft.conflictAdapter + "。开启后，Edge 等使用 Windows 代理的软件由 WinGate 分流；其他流量继续由原软件管理。"}
               </span>
             </div>
             <button
