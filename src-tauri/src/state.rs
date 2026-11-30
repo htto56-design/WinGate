@@ -108,6 +108,7 @@ struct ActiveExternalTakeoverContext {
     dns_port: u16,
 }
 
+const RESUME_APP_ROUTES: &str = "resume_app_routes";
 const DIRECT_BACKUP_KEY: &str = "direct_connection_backup";
 const DIRECT_ONLY: u32 = 1; // WinINet PROXY_TYPE_DIRECT
 
@@ -116,6 +117,8 @@ struct DirectBackup {
     flags: u32,
     gateway_running: bool,
     takeover: Option<(String, u16, String)>,
+    #[serde(default)]
+    use_system_proxy: bool,
     previous_system_proxy: Option<sysproxy::SystemProxyState>,
 }
 
@@ -621,6 +624,7 @@ impl AppState {
 
     pub async fn stop_gateway(&self) -> Result<()> {
         let _guard = self.op_lock.lock().await;
+        self.db.set_meta_value(RESUME_APP_ROUTES, "")?;
         self.stop_gateway_inner(true);
         Ok(())
     }
@@ -734,16 +738,68 @@ impl AppState {
         let _guard = self.op_lock.lock().await;
 
         if !enabled {
+            self.db.set_meta_value(RESUME_APP_ROUTES, "")?;
             self.stop_gateway_inner(true);
             return Ok(self.force_takeover_snapshot());
         }
 
         self.ensure_proxy_allowed()?;
-        self.start_takeover_locked(target_kind, target_port, target_protocol).await
+        self.db.set_meta_value(RESUME_APP_ROUTES, "")?;
+        self.start_takeover_locked(target_kind, target_port, target_protocol, false).await
+    }
+
+    pub fn app_proxy_entry(&self) -> Option<(u16, u16)> {
+        self.active_external_takeover.lock().unwrap().as_ref().filter(|ctx| ctx.use_system_proxy)
+            .map(|ctx| (ctx.mixed_port, ctx.target_port))
+    }
+
+    pub async fn apply_app_routes(&self) -> Result<()> {
+        let _guard = self.op_lock.lock().await;
+        self.ensure_proxy_allowed()?;
+        anyhow::ensure!(self.settings.lock().unwrap().direct_app_whitelist_enabled, "请先开启直连名单");
+        if let Some((entry, _)) = self.app_proxy_entry() {
+            sysproxy::claim_app_proxy(entry)?;
+        } else if !*self.enabled.lock().unwrap() {
+            let proxy = sysproxy::read_system_proxy()?;
+            let port = proxy.enabled.then(|| sysproxy::local_proxy_port(&proxy.server)).flatten()
+                .context("未检测到唯一的本机系统代理，请在「电脑代理」选择来源并开启")?;
+            self.start_takeover_locked(Some("external_port".into()), Some(port), Some("auto".into()), true).await?;
+        } else {
+            self.apply_runtime_policy_change().await?;
+        }
+        if let Some((_, upstream)) = self.app_proxy_entry() {
+            self.db.set_meta_value(RESUME_APP_ROUTES, &upstream.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn repair_app_entry_if_replaced(&self) -> Result<()> {
+        let Ok(_guard) = self.op_lock.try_lock() else { return Ok(()); };
+        if self.is_explicit_exit() || !*self.enabled.lock().unwrap()
+            || !self.settings.lock().unwrap().direct_app_whitelist_enabled { return Ok(()); }
+        let Some((entry, upstream)) = self.app_proxy_entry() else { return Ok(()); };
+        let proxy = sysproxy::read_system_proxy()?;
+        // Only recover the exact upstream this session attached to; a new VPN or proxy needs a fresh choice.
+        if proxy.enabled && sysproxy::local_proxy_port(&proxy.server) == Some(upstream) {
+            sysproxy::claim_app_proxy(entry)?;
+            self.append_log("原代理重新占用了 Windows 入口，已恢复直连名单分流");
+        }
+        Ok(())
+    }
+
+    pub async fn resume_app_routes(&self) -> Result<bool> {
+        let _guard = self.op_lock.lock().await;
+        let previous = self.db.get_meta_value(RESUME_APP_ROUTES)?.and_then(|p| p.parse::<u16>().ok());
+        if previous.is_none() || *self.enabled.lock().unwrap() || self.direct_backup()?.is_some()
+            || !self.settings.lock().unwrap().direct_app_whitelist_enabled { return Ok(false); }
+        let proxy = sysproxy::read_system_proxy()?;
+        if !proxy.enabled || sysproxy::local_proxy_port(&proxy.server) != previous { return Ok(false); }
+        self.start_takeover_locked(Some("external_port".into()), previous, Some("auto".into()), true).await?;
+        Ok(true)
     }
 
     async fn start_takeover_locked(
-        &self, target_kind: Option<String>, target_port: Option<u16>, target_protocol: Option<String>,
+        &self, target_kind: Option<String>, target_port: Option<u16>, target_protocol: Option<String>, prefer_system_proxy: bool,
     ) -> Result<ForceTakeoverStatus> {
         if !self.is_admin {
             return Err(anyhow!(
@@ -753,7 +809,7 @@ impl AppState {
 
         let kind = target_kind.unwrap_or_else(|| self.force_takeover.lock().unwrap().target_kind.clone());
         let conflict = LocalNetMonitor::detect_conflict_tun_adapter();
-        let use_system_proxy = kind == "external_port" && conflict.is_some();
+        let use_system_proxy = kind == "external_port" && (prefer_system_proxy || conflict.is_some());
         if let Some(conflict) = conflict.filter(|_| !use_system_proxy) {
             return Err(anyhow!(
                 "检测到其他软件已开启虚拟接管（{}）。请先在原软件里关闭它的接管模式（保留代理端口即可），再点此开启。",
@@ -852,7 +908,7 @@ impl AppState {
                 *self.status.lock().unwrap() = CoreStatus::Paused;
                 return Err(anyhow!("请输入有效的代理端口号（1024–65535）"));
             }
-            if port == mixed_port {
+            if port == mixed_port && !use_system_proxy {
                 *self.status.lock().unwrap() = CoreStatus::Paused;
                 return Err(anyhow!(
                     "目标端口不能与本软件自身端口 {} 相同，请填写其他代理软件的端口（如 10808）",
@@ -967,7 +1023,7 @@ impl AppState {
         *self.saved_sysproxy_before_takeover.lock().unwrap() = Some(original_proxy);
         let proxy_change = if use_system_proxy {
             let entry = self.active_external_takeover.lock().unwrap().as_ref().unwrap().mixed_port;
-            sysproxy::enable_system_proxy(entry).and_then(|_| sysproxy::connection_flags(Some(3)).map(|_| ()))
+            sysproxy::claim_app_proxy(entry)
         } else {
             sysproxy::connection_flags(Some(DIRECT_ONLY)).map(|_| ())
         };
@@ -1090,6 +1146,7 @@ impl AppState {
                 };
                 let backup = DirectBackup {
                     flags: original_flags, gateway_running, takeover,
+                    use_system_proxy: self.app_proxy_entry().is_some(),
                     previous_system_proxy: self.saved_sysproxy_before_takeover.lock().unwrap().clone(),
                 };
                 self.db.set_meta_value(DIRECT_BACKUP_KEY, &serde_json::to_string(&backup)?)?;
@@ -1108,7 +1165,7 @@ impl AppState {
         }
         let restore = async {
             if let Some((kind, port, protocol)) = backup.takeover {
-                self.start_takeover_locked(Some(kind), Some(port), Some(protocol)).await?;
+                self.start_takeover_locked(Some(kind), Some(port), Some(protocol), backup.use_system_proxy).await?;
                 *self.saved_sysproxy_before_takeover.lock().unwrap() = backup.previous_system_proxy;
             } else if backup.gateway_running {
                 self.start_gateway_locked().await?;
@@ -1207,6 +1264,7 @@ impl AppState {
 
     pub async fn run_network_rescue(&self) -> RescueReport {
         let _guard = self.op_lock.lock().await;
+        let _ = self.db.set_meta_value(RESUME_APP_ROUTES, "");
         let mut steps = Vec::new();
 
         *self.enabled.lock().unwrap() = false;

@@ -93,6 +93,10 @@ pub struct RawConnectionItem {
     #[serde(default)]
     pub chains: Vec<String>,
     #[serde(default)]
+    pub rule: String,
+    #[serde(default, rename = "rulePayload")]
+    pub rule_payload: String,
+    #[serde(default)]
     pub metadata: RawConnectionMetadata,
 }
 
@@ -100,6 +104,10 @@ pub struct RawConnectionItem {
 pub struct RawConnectionMetadata {
     #[serde(default)]
     pub host: String,
+    #[serde(default)]
+    pub process: String,
+    #[serde(default, rename = "processPath")]
+    pub process_path: String,
     #[serde(default, rename = "destinationIP")]
     pub destination_ip: String,
     #[serde(default, rename = "sourceIP")]

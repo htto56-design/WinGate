@@ -219,6 +219,8 @@ export interface WebRtcLeakResult {
 }
 
 export interface TelemetrySnapshot {
+  appRoutes: Record<string, { broadband: number; direct: number; proxy: number }>;
+  appEntryLost: boolean;
   downBps: number;
   upBps: number;
   proxyBps: number;

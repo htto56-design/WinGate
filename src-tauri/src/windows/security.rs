@@ -5,7 +5,7 @@ use chrono::Local;
 use serde_json::Value;
 
 use crate::models::{DnsLeakInfo, IpGeoInfo, NetworkEnvironmentReport, OpenPortInfo};
-use crate::windows::geo::{country_code_to_flag, OfflineGeoReader};
+use crate::windows::geo::{country_code_to_flag, country_code_to_zh, OfflineGeoReader};
 use crate::windows::netmon::LocalNetMonitor;
 use crate::windows::sysproxy;
 
@@ -86,6 +86,7 @@ pub async fn inspect_network_environment(
     gateway_running: bool,
     mixed_port: u16,
     open_ports: &[OpenPortInfo],
+    ip_only: bool,
 ) -> NetworkEnvironmentReport {
     let sys_proxy_state = sysproxy::read_system_proxy().ok();
     let detected_system_proxy = sys_proxy_state
@@ -108,7 +109,7 @@ pub async fn inspect_network_environment(
 
     let direct_client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(7))
         .user_agent("WinGate-EnvCheck/1.0")
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
@@ -119,7 +120,7 @@ pub async fn inspect_network_environment(
             .and_then(|p| {
                 reqwest::Client::builder()
                     .proxy(p)
-                    .timeout(Duration::from_secs(3))
+                    .timeout(Duration::from_secs(7))
                     .user_agent("WinGate-EnvCheck/1.0")
                     .build()
                     .ok()
@@ -129,13 +130,26 @@ pub async fn inspect_network_environment(
     };
 
     let (domestic_ip, effective_ip, cf_trace, dns_raw) = tokio::join!(
-        fetch_domestic_ip(&direct_client),
+        async {
+            let Some(ip) = LocalNetMonitor::physical_ipv4() else {
+                return IpGeoInfo { detail: "未找到已连接的本地 IPv4 宽带网卡".into(), ..Default::default() };
+            };
+            match reqwest::Client::builder().no_proxy().local_address(IpAddr::V4(ip))
+                .timeout(Duration::from_secs(7)).build() {
+                Ok(physical) => {
+                    let (geo, trace) = tokio::join!(fetch_domestic_ip(&physical), fetch_cloudflare_trace(&physical));
+                    geo_for_site(geo, trace.0.as_deref(), trace.1.as_deref())
+                }
+                Err(err) => IpGeoInfo { detail: format!("绑定宽带网卡失败：{err}"), ..Default::default() },
+            }
+        },
         fetch_effective_geo_ip(&effective_client),
         fetch_cloudflare_trace(&effective_client),
-        fetch_dns_exit(&effective_client),
+        async { if ip_only { None } else { fetch_dns_exit(&effective_client).await } },
     );
 
     let (cloudflare_ip, cloudflare_country) = cf_trace;
+    let effective_ip = geo_for_site(effective_ip, cloudflare_ip.as_deref(), cloudflare_country.as_deref());
     let dns_leak = evaluate_dns_leak(dns_raw, &effective_ip, effective_proxy_url.is_some());
 
     let total_port_count = open_ports.len();
@@ -163,6 +177,19 @@ pub async fn inspect_network_environment(
         exposed_port_count,
         in_use_port_count,
         high_risk_port_count,
+    }
+}
+
+/// Different destinations may see different public addresses. Compare both routes at the same site
+/// and retain city/ISP details only if they describe the address seen there.
+fn geo_for_site(geo: IpGeoInfo, ip: Option<&str>, region: Option<&str>) -> IpGeoInfo {
+    let Some(ip) = ip.filter(|ip| ip.parse::<IpAddr>().is_ok()) else { return geo; };
+    if geo.reachable && geo.ip == ip { return geo; }
+    let code = region.unwrap_or_default();
+    IpGeoInfo {
+        reachable: true, ip: ip.into(), flag: country_code_to_flag(code),
+        country_code: code.into(), country: country_code_to_zh(code).into(),
+        source: "Cloudflare".into(), ..Default::default()
     }
 }
 

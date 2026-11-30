@@ -51,6 +51,7 @@ struct TcpConnKey {
 
 /// Windows 本机全流量、应用/服务/出口精细归因与开放端口监控器（纯 Win32 IP Helper API，零驱动零侵入）
 pub struct LocalNetMonitor {
+    pub external_app_connections: HashMap<String, usize>,
     prev_if_octets: HashMap<u64, (u64, u64)>,
     prev_tcp_bytes: HashMap<TcpConnKey, (u64, u64)>,
     enabled_estats: HashSet<TcpConnKey>,
@@ -66,6 +67,7 @@ impl LocalNetMonitor {
     pub fn new() -> Self {
         Self {
             prev_if_octets: HashMap::new(),
+            external_app_connections: HashMap::new(),
             prev_tcp_bytes: HashMap::new(),
             enabled_estats: HashSet::new(),
             failed_estats: HashSet::new(),
@@ -394,6 +396,36 @@ impl LocalNetMonitor {
         String::new()
     }
 
+    #[cfg(windows)]
+    pub fn physical_ipv4() -> Option<Ipv4Addr> {
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            ConvertInterfaceAliasToLuid, FreeMibTable, GetUnicastIpAddressTable,
+        };
+        use windows_sys::Win32::Networking::WinSock::{AF_INET, IpDadStatePreferred};
+        let mut monitor = Self::new();
+        let (_, _, _, _, _, adapters) = monitor.sample_adapters(1.0);
+        let adapter = adapters.iter().find(|adapter| {
+            let kind = match adapter.adapter_type.as_str() { "wifi" => 71, "ethernet" => 6, _ => return false };
+            is_physical_network_adapter(kind, &adapter.name, &adapter.description)
+        })?;
+        let alias: Vec<u16> = adapter.name.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let mut luid = std::mem::zeroed();
+            if ConvertInterfaceAliasToLuid(alias.as_ptr(), &mut luid) != 0 { return None; }
+            let mut table = std::ptr::null_mut();
+            if GetUnicastIpAddressTable(AF_INET, &mut table) != 0 || table.is_null() { return None; }
+            let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+            let result = rows.iter().find(|row| row.InterfaceLuid.Value == luid.Value
+                && row.SkipAsSource == 0 && row.DadState == IpDadStatePreferred)
+                .map(|row| Ipv4Addr::from(row.Address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes()));
+            FreeMibTable(table.cast());
+            result
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn physical_ipv4() -> Option<Ipv4Addr> { None }
+
     /// 从当前开放监听端口中自动识别正在运行的本机代理软件端口（如 v2rayN 10808 / Clash 7890 等）
     pub fn detect_local_proxy_ports(
         open_ports: &[OpenPortInfo],
@@ -717,6 +749,7 @@ impl LocalNetMonitor {
         // 2. 处理全部 ESTABLISHED 活跃连接：精细解析域名 + 国家归属地 + 出口通道 + 实时字节
         // 每轮最多对 32 条新连接开启 EStats，避免上百条并发连接首次建表时拖慢系统
         let mut new_estats_budget: usize = 32;
+        self.external_app_connections.clear();
         for row in tcp_estab_rows {
             let pid = row.dwOwningPid;
             let local_port = u16::from_be(row.dwLocalPort as u16);
@@ -733,6 +766,9 @@ impl LocalNetMonitor {
                     external_proxy_owner.as_deref(),
                 );
 
+            if channel_id == "external_proxy" {
+                *self.external_app_connections.entry(exe_name.to_lowercase()).or_default() += 1;
+            }
             if !include {
                 continue;
             }

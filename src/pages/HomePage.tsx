@@ -62,6 +62,7 @@ export function HomePage() {
           <span><Globe2 size={24} />互联网</span>
         </div>
       </section>
+      <NetworkAuditPage onHome />
       <section className="hig-card px-5 py-4 flex items-center justify-between gap-5">
         <div><h2 className="text-[15px] font-semibold">一键直连</h2>
           <p className="text-[13px] text-ink-secondary mt-1">开启后，停止 WinGate 代理并关闭 Windows 手动和自动代理。关闭开关会恢复原来的设置和线路。</p>
@@ -76,7 +77,6 @@ export function HomePage() {
         <ForceTakeoverCard />
         <DirectWhitelistCard />
       </div>
-      <NetworkAuditPage onHome />
       <HomeSpeedSection />
     </div>
   );

@@ -51,6 +51,8 @@ const defaultGateway: GatewaySnapshot = {
 };
 
 const defaultTelemetry: TelemetrySnapshot = {
+  appRoutes: {},
+  appEntryLost: false,
   downBps: 0,
   upBps: 0,
   proxyBps: 0,
@@ -293,7 +295,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         set({ telemetry: snap });
       })),
       safeListen(() => api.onStateChanged((gw) => {
-        if (!signal.aborted) set({ gateway: { ...defaultGateway, ...gw } });
+        if (!signal.aborted) {
+          set({ gateway: { ...defaultGateway, ...gw } });
+          void get().refreshForceTakeover();
+        }
       })),
       safeListen(() => api.onRescueDone((report) => {
         if (signal.aborted) return;

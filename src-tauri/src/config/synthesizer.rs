@@ -700,8 +700,9 @@ pub fn synthesize_force_port_takeover_yaml(params: &ForcePortTakeoverParams) -> 
         "clash.exe".into(),
         "clash-verge.exe".into(),
         "mihomo.exe".into(),
-        "WinGate.exe".into(),
     ];
+    // In system-proxy mode WinGate's own website IP check must follow the default app route.
+    if !params.use_system_proxy { bypass_procs.push("WinGate.exe".into()); }
     if let Some(owner) = params
         .owner_process_name
         .as_deref()
@@ -1088,6 +1089,7 @@ proxies:
         assert_eq!(direct["ip-version"].as_str(), Some("ipv4"));
         let rules = yaml["rules"].as_sequence().unwrap();
         assert!(rules.iter().any(|r| r.as_str() == Some("PROCESS-NAME,msedge.exe,本地宽带")));
+        assert!(!rules.iter().any(|r| r.as_str() == Some("PROCESS-NAME,WinGate.exe,本地宽带")));
         assert_eq!(rules.last().unwrap().as_str(), Some("MATCH,本地强接管出口"));
         p.direct_whitelist_processes.clear();
         assert!(!synthesize_force_port_takeover_yaml(&p).unwrap().contains("msedge.exe"));

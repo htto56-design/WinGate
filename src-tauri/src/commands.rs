@@ -465,6 +465,7 @@ pub async fn network_health_check(
 
 #[tauri::command]
 pub async fn network_env_inspect(
+    ip_only: Option<bool>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<NetworkEnvironmentReport, String> {
     let running = *state.enabled.lock().unwrap();
@@ -476,13 +477,17 @@ pub async fn network_env_inspect(
             .unwrap_or_default();
     }
     let started = std::time::Instant::now();
-    let report = security::inspect_network_environment(running, mixed_port, &ports).await;
-    state.append_log(&format!(
+    let probe_gateway = running && state.app_proxy_entry().is_none_or(|(entry, _)| {
+        crate::windows::sysproxy::read_system_proxy().ok().is_some_and(|proxy|
+            proxy.enabled && crate::windows::sysproxy::local_proxy_port(&proxy.server) == Some(entry))
+    });
+    let report = security::inspect_network_environment(probe_gateway, mixed_port, &ports, ip_only.unwrap_or(false)).await;
+    if !ip_only.unwrap_or(false) { state.append_log(&format!(
         "网络检测完成: 耗时 {}ms 实际出口={} 国内出口={}",
         started.elapsed().as_millis(),
         report.effective_ip.ip,
         report.domestic_ip.ip
-    ));
+    )); }
 
     let ext_label = if report.effective_ip.reachable {
         let loc = if !report.effective_ip.city.is_empty() {
@@ -537,6 +542,23 @@ pub async fn force_takeover_status(
     tokio::task::spawn_blocking(move || st.force_takeover_snapshot())
         .await
         .map_err(|_| "获取状态失败".to_string())
+}
+
+#[tauri::command]
+pub fn open_edge_ip_check() -> Result<(), String> {
+    // Explorer opens a tab using the signed-in desktop user's normal Edge session.
+    let windows = std::env::var_os("SystemRoot").ok_or("无法定位 Windows")?;
+    std::process::Command::new(std::path::PathBuf::from(windows).join("explorer.exe"))
+        .arg("microsoft-edge:https://www.cloudflare.com/cdn-cgi/trace")
+        .spawn().map_err(|e| format!("无法打开 Edge：{e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn apply_app_routes(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<BootstrapPayload, String> {
+    state.apply_app_routes().await.map_err(map_err)?;
+    refresh_tray_menu(&app, &state);
+    state.bootstrap_payload().map_err(map_err)
 }
 
 #[tauri::command]

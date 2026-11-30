@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { Check, FolderOpen, Plus, Split, X } from "lucide-react";
 
 import { open as pickFile } from "@tauri-apps/plugin-dialog";
-import { isTauriRuntime } from "../api/tauri";
+import { api, isTauriRuntime } from "../api/tauri";
 import { useAppStore } from "../stores/useAppStore";
 import { StatusPill } from "./StatusPill";
 import { ToggleSwitch } from "./ToggleSwitch";
@@ -92,10 +92,32 @@ function programName(raw: string) {
   return exe.length <= 255 ? exe : "";
 }
 
+function LiveAppRoutes({ programs }: { programs: { name: string; files: string[] }[] }) {
+  const routes = useAppStore(s => s.telemetry.appRoutes);
+  return <div className="space-y-1.5">
+    <h3 className="text-xs font-medium">实时连接</h3>
+    {programs.map(({name, files}) => {
+      const counts = files.map(file => routes?.[file.toLowerCase()]).filter(Boolean);
+      const broadband = counts.reduce((sum, c) => sum + c.broadband, 0);
+      const direct = counts.reduce((sum, c) => sum + c.direct, 0);
+      const proxy = counts.reduce((sum, c) => sum + c.proxy, 0);
+      const detail = [broadband && ('本地宽带 ' + broadband + ' 条'), direct && ('直连规则 ' + direct + ' 条'), proxy && ('仍走代理 ' + proxy + ' 条')].filter(Boolean).join(' · ');
+      return <div key={name} className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <span>{name}</span><StatusPill tone={proxy ? "amber" : broadband || direct ? "green" : "neutral"}>{detail || "等待可识别的新连接"}</StatusPill>
+      </div>;
+    })}
+    <p className="text-xs text-ink-secondary">每两秒读取一次活动连接。请在软件里打开新网页或发起下载，查看实际线路。</p>
+  </div>;
+}
+
 export function DirectWhitelistCard() {
   const settings = useAppStore((s) => s.settings);
   const running = useAppStore((s) => s.gateway.enabled);
-  const busy = useAppStore((s) => s.loading.bootstrapping);
+  const busy = useAppStore(s => s.loading.bootstrapping || s.loading.togglingTakeover || s.loading.togglingDirect || s.loading.togglingGateway);
+  const directMode = useAppStore(s => s.gateway.directMode);
+  const entryLost = useAppStore(s => s.telemetry.appEntryLost);
+  const applyBootstrap = useAppStore(s => s.applyBootstrap);
+  const [routeMessage, setRouteMessage] = useState("");
   const save = useAppStore((s) => s.updateSettings);
   const [editing, setEditing] = useState(false);
   const [input, setInput] = useState("");
@@ -103,9 +125,28 @@ export function DirectWhitelistCard() {
   const [saving, setSaving] = useState(false);
   const enabled = settings.directAppWhitelistEnabled;
   const list = settings.customDirectProcesses;
-  const persist = async (patch: Partial<typeof settings>, notice: string) => {
+  const applyRoutes = async () => {
+    if (!isTauriRuntime()) return;
+    if (directMode) { setRouteMessage("名单已保存。请先关闭「一键直连」，再启用分流。"); return; }
+    try {
+      applyBootstrap(await api.applyAppRoutes());
+      setRouteMessage("已应用名单，打开新网页后可在下方查看实际连接。");
+    } catch (err) {
+      setRouteMessage("名单已保存，分流未能接入。" + String(err));
+    }
+  };
+  const activate = async () => {
     setSaving(true);
-    try { return await save(patch, notice); } finally { setSaving(false); }
+    try { await applyRoutes(); } finally { setSaving(false); }
+  };
+  const persist = async (patch: Partial<typeof settings>, notice: string, activateRoute = false) => {
+    setSaving(true);
+    setRouteMessage("");
+    try {
+      if (!await save(patch, notice)) return false;
+      if (activateRoute && (!running || entryLost)) await applyRoutes();
+      return true;
+    } finally { setSaving(false); }
   };
   const add = async (raw: string) => {
     const name = programName(raw);
@@ -113,10 +154,12 @@ export function DirectWhitelistCard() {
     const preset = presets.find((p) => p.file.toLowerCase() === name.toLowerCase());
     const exists = list.some((p) => p.toLowerCase() === name.toLowerCase());
     if (enabled && (preset ? settings[preset.key] : exists)) {
-      setMessage(name + " 已在直连名单中。"); return;
+      setMessage(name + " 已在直连名单中。");
+      if (!running || entryLost) await activate();
+      return;
     }
     const patch = preset ? { [preset.key]: true } : { customDirectProcesses: exists ? list : [...list, name] };
-    if (await persist({ ...patch, directAppWhitelistEnabled: true }, "已保存直连规则：" + name)) {
+    if (await persist({ ...patch, directAppWhitelistEnabled: true }, "已保存直连规则：" + name, true)) {
       setInput(""); setMessage(""); setEditing(false);
     } else { setMessage("保存失败，输入已保留。请查看错误提示后重试。"); }
   };
@@ -131,13 +174,13 @@ export function DirectWhitelistCard() {
       <fieldset disabled={busy || saving} className="space-y-3 min-w-0">
         <div className="flex items-center justify-between gap-3">
           <div><h2 className="font-semibold flex items-center gap-2"><Split size={17} />指定软件走本地网络</h2>
-            <p className="text-xs text-ink-secondary mt-1">选中的软件使用本地宽带，其他软件沿用代理线路。</p></div>
-          <ToggleSwitch checked={enabled} onChange={(next) => void persist({directAppWhitelistEnabled: next}, next ? "已启用直连名单" : "已暂停直连名单")} ariaLabel="启用直连软件规则" />
+            <p className="text-xs text-ink-secondary mt-1">添加软件后自动接入电脑当前的本机代理，让新连接按名单分流。</p></div>
+          <ToggleSwitch checked={enabled} onChange={(next) => void persist({directAppWhitelistEnabled: next}, next ? "已启用直连名单" : "已暂停直连名单", next)} ariaLabel="启用直连软件规则" />
         </div>
         <div className="grid grid-cols-3 gap-2">
           {presets.map(({ name, key }) => {
             const checked = enabled && settings[key];
-            return <button type="button" key={key} aria-pressed={checked} onClick={() => void persist({ directAppWhitelistEnabled: true, [key]: !checked }, name + (checked ? " 已移出直连名单" : " 已加入直连名单"))}
+            return <button type="button" key={key} aria-pressed={checked} onClick={() => void persist({ directAppWhitelistEnabled: true, [key]: !checked }, name + (checked ? " 已移出直连名单" : " 已加入直连名单"), !checked)}
               className={"rounded-control border px-2 py-2 text-xs flex items-center justify-center gap-1 " + (checked ? "border-accent bg-[var(--accent-soft)] text-ink" : "border-hairline text-ink-secondary")}>
               {checked && <Check size={13} />}{name}</button>;
           })}
@@ -153,7 +196,25 @@ export function DirectWhitelistCard() {
           <button type="submit" className="bg-accent text-white px-3 py-1.5 rounded-control text-xs">添加</button>
         </form><RunningAppSuggestions customList={list} onPick={n => void add(n)} />
           {message && <p role="status" className="text-xs text-ink-secondary">{message}</p>}</div>}
-        <div><StatusPill tone={enabled && running ? "green" : "neutral"}>{saving ? "正在保存…" : !enabled ? "名单已暂停" : running ? "WinGate 分流中" : "名单已保存 · 开启电脑代理后生效"}</StatusPill></div>
+        {enabled && <>
+          {(!running || entryLost) && <div className="rounded-control bg-sidebar p-2.5 space-y-2">
+            <p className="text-xs">{entryLost ? "Windows 代理入口已改变，部分连接可能绕过名单。" : "直连名单已保存，WinGate 尚未接入当前代理。"}</p>
+            <button type="button" disabled={directMode} onClick={() => void activate()} className="rounded-control bg-accent px-3 py-1.5 text-xs text-white disabled:opacity-50">
+              {directMode ? "先关闭一键直连" : entryLost ? "重新接入当前代理" : "立即应用直连名单"}
+            </button>
+          </div>}
+          <LiveAppRoutes programs={[
+            ...(settings.bypassEdge ? [{ name: "Microsoft Edge", files: ["msedge.exe"] }] : []),
+            ...(settings.bypassWechat ? [{ name: "微信", files: ["wechat.exe","weixin.exe","wechatappex.exe","wechatplayer.exe","wechatutility.exe","wechatbrowser.exe","wechatocr.exe"] }] : []),
+            ...(settings.bypassQq ? [{ name: "QQ", files: ["qq.exe","qqnt.exe","qqsclauncher.exe","qqprotect.exe","tim.exe","qqurlmgr.exe"] }] : []),
+            ...list.map(name => ({name, files:[name]})),
+          ]}/>
+          {settings.bypassEdge && isTauriRuntime() && <div className="text-xs space-y-1">
+            <button type="button" className="text-accent underline" onClick={() => void api.openEdgeIpCheck().catch(e => setRouteMessage(String(e)))}>用我正在使用的 Edge 查 IP</button>
+            <p className="text-ink-secondary">新标签页中的 ip= 是网站看到的地址，loc= 是国家或地区代码。</p>
+          </div>}
+        </>}
+        {routeMessage && <p role="status" className="text-xs text-ink-secondary">{routeMessage}</p>}
       </fieldset>
     </section>
   );

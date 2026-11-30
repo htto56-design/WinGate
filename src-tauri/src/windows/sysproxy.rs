@@ -30,6 +30,52 @@ pub fn is_loopback_proxy(server: &str) -> bool {
         || lower.contains("=127.0.0.1:")
 }
 
+pub fn local_proxy_port(server: &str) -> Option<u16> {
+    let mut selected = None;
+    for part in server.split(';').filter(|v| !v.trim().is_empty()) {
+        let endpoint = part.trim().split_once('=').map_or(part.trim(), |(_, v)| v.trim());
+        let endpoint = endpoint.strip_prefix("http://").or_else(|| endpoint.strip_prefix("socks5://")).unwrap_or(endpoint);
+        let (host, port) = endpoint.rsplit_once(':')?;
+        if !["localhost", "127.0.0.1"].iter().any(|s| host.eq_ignore_ascii_case(s)) { return None; }
+        let port = port.parse::<u16>().ok().filter(|p| *p > 0)?;
+        if selected.is_some_and(|previous| previous != port) { return None; }
+        selected = Some(port);
+    }
+    selected
+}
+
+#[cfg(windows)]
+fn write_connection(flags: u32, server: &str, bypass: &str) -> Result<()> {
+    use windows_sys::Win32::Networking::WinInet::*;
+    use std::{mem::size_of, ptr};
+    let mut server: Vec<u16> = server.encode_utf16().chain(Some(0)).collect();
+    let mut bypass: Vec<u16> = bypass.encode_utf16().chain(Some(0)).collect();
+    let mut options = [
+        INTERNET_PER_CONN_OPTIONW { dwOption: INTERNET_PER_CONN_FLAGS, Value: INTERNET_PER_CONN_OPTIONW_0 { dwValue: flags } },
+        INTERNET_PER_CONN_OPTIONW { dwOption: INTERNET_PER_CONN_PROXY_SERVER, Value: INTERNET_PER_CONN_OPTIONW_0 { pszValue: server.as_mut_ptr() } },
+        INTERNET_PER_CONN_OPTIONW { dwOption: INTERNET_PER_CONN_PROXY_BYPASS, Value: INTERNET_PER_CONN_OPTIONW_0 { pszValue: bypass.as_mut_ptr() } },
+    ];
+    let size = size_of::<INTERNET_PER_CONN_OPTION_LISTW>() as u32;
+    let mut list = INTERNET_PER_CONN_OPTION_LISTW { dwSize: size, pszConnection: ptr::null_mut(),
+        dwOptionCount: options.len() as u32, dwOptionError: 0, pOptions: options.as_mut_ptr() };
+    let ok = unsafe { InternetSetOptionW(ptr::null(), INTERNET_OPTION_PER_CONNECTION_OPTION,
+        (&mut list as *mut INTERNET_PER_CONN_OPTION_LISTW).cast(), size) };
+    if ok == 0 { return Err(std::io::Error::last_os_error()).context("Windows 未接受代理地址和连接模式"); }
+    notify_internet_settings_changed();
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn write_connection(_: u32, _: &str, _: &str) -> Result<()> { anyhow::bail!("需要 Windows") }
+
+pub fn claim_app_proxy(port: u16) -> Result<()> {
+    write_connection(3, &format_local_proxy_server(port), DEFAULT_PROXY_OVERRIDE)?;
+    let current = read_system_proxy()?;
+    anyhow::ensure!(current.enabled && local_proxy_port(&current.server) == Some(port)
+        && connection_flags(None)? & 15 == 3, "Windows 代理入口没有切换成功，请检查其他代理软件是否正在改写设置");
+    Ok(())
+}
+
 /// 读取当前 Windows 系统代理状态
 #[cfg(windows)]
 pub fn read_system_proxy() -> Result<SystemProxyState> {
@@ -137,7 +183,7 @@ pub fn restore_system_proxy(prev: &SystemProxyState) -> Result<()> {
         .context("恢复系统代理启用状态失败")?;
     key.set_value("ProxyServer", &prev.server)?;
     key.set_value("ProxyOverride", &prev.override_list)?;
-    if let Some(flags) = prev.flags { connection_flags(Some(flags))?; }
+    if let Some(flags) = prev.flags { write_connection(flags, &prev.server, &prev.override_list)?; }
     notify_internet_settings_changed();
     Ok(())
 }
@@ -193,6 +239,9 @@ mod tests {
 
     #[test]
     fn test_proxy_server_helpers() {
+        assert_eq!(local_proxy_port("http=localhost:10808;https=127.0.0.1:10808"), Some(10808));
+        assert_eq!(local_proxy_port("https=proxy.example:10808"), None);
+        assert_eq!(local_proxy_port("http=localhost:10808;https=localhost:7890"), None);
         assert_eq!(format_local_proxy_server(7897), "127.0.0.1:7897");
         assert!(is_loopback_proxy("127.0.0.1:7897"));
         assert!(is_loopback_proxy("http=127.0.0.1:7897;https=127.0.0.1:7897"));

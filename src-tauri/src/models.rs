@@ -376,6 +376,8 @@ pub struct NetworkEnvironmentReport {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TelemetrySnapshot {
+    pub app_routes: std::collections::BTreeMap<String, AppRouteCounts>,
+    pub app_entry_lost: bool,
     pub down_bps: u64,
     pub up_bps: u64,
     pub proxy_bps: u64,
@@ -394,6 +396,14 @@ pub struct TelemetrySnapshot {
     pub channels: Vec<ChannelSummary>,
     pub live_flows: Vec<LiveFlowItem>,
     pub open_ports: Vec<OpenPortInfo>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppRouteCounts {
+    pub broadband: usize,
+    pub direct: usize,
+    pub proxy: usize,
 }
 
 /// 核心状态快照

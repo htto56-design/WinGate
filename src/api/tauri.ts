@@ -73,9 +73,12 @@ export const api = {
 
   networkHealthCheck: () => invoke<HealthCheckReport>("network_health_check"),
 
-  networkEnvInspect: () => invoke<NetworkEnvironmentReport>("network_env_inspect"),
+  networkEnvInspect: (ipOnly = false) => invoke<NetworkEnvironmentReport>("network_env_inspect", { ipOnly }),
 
   ipGeoLookup: (ips: string[]) => invoke<IpGeoInfo[]>("ip_geo_lookup", { ips }),
+
+  openEdgeIpCheck: () => invoke<void>("open_edge_ip_check"),
+  applyAppRoutes: () => invoke<BootstrapPayload>("apply_app_routes"),
 
   forceTakeoverStatus: () => invoke<ForceTakeoverStatus>("force_takeover_status"),
 

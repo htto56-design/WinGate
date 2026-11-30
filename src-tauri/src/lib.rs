@@ -260,6 +260,18 @@ pub fn run() {
             }
             let _tray = tray_builder.build(app)?;
 
+            let resume = state.clone();
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                match resume.resume_app_routes().await {
+                    Ok(true) => {
+                        refresh_tray_menu(&handle, &resume);
+                        let _ = handle.emit("wingate://state-changed", resume.gateway_snapshot());
+                    }
+                    Err(err) => resume.append_log(&format!("恢复直连名单失败：{err}")),
+                    Ok(false) => {}
+                }
+            });
             spawn_telemetry_worker(app.handle().clone(), state);
 
             Ok(())
@@ -304,6 +316,8 @@ pub fn run() {
             commands::ip_geo_lookup,
             commands::force_takeover_status,
             commands::force_takeover_toggle,
+            commands::apply_app_routes,
+            commands::open_edge_ip_check,
             commands::ports_list,
             commands::crash_banner_dismiss,
             commands::settings_update,

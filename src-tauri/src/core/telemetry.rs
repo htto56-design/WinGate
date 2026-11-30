@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -9,10 +9,10 @@ use serde::Deserialize;
 use tauri::{AppHandle, Emitter};
 use tokio_tungstenite::connect_async;
 
-use crate::models::{CoreStatus, RecentDomainHit, SpeedSample};
+use crate::models::{AppRouteCounts, CoreStatus, RecentDomainHit, SpeedSample};
 use crate::state::AppState;
 use crate::windows::netmon::{ChannelContext, LocalNetMonitor};
-use crate::windows::{security, sysproxy};
+use crate::windows::sysproxy;
 
 #[derive(Debug, Deserialize)]
 struct TrafficTick {
@@ -31,7 +31,22 @@ struct CoreStats {
     direct_bps: u64,
     connections: usize,
     domain_hits: Vec<RecentDomainHit>,
+    app_routes: BTreeMap<String, AppRouteCounts>,
+    routes_checked: i64,
     updated_at: i64,
+}
+
+fn record_app_route(routes: &mut BTreeMap<String, AppRouteCounts>, c: &crate::core::mihomo::RawConnectionItem) {
+    let process_rule = c.rule.eq_ignore_ascii_case("ProcessName");
+    let name = [&c.metadata.process, &c.metadata.process_path].into_iter()
+        .find(|v| !v.is_empty()).map(String::as_str)
+        .or_else(|| process_rule.then_some(c.rule_payload.as_str())).unwrap_or("");
+    let exe = name.rsplit(['/', '\\']).next().unwrap_or("").to_lowercase();
+    if !exe.ends_with(".exe") || c.chains.is_empty() { return; }
+    let counts = routes.entry(exe).or_default();
+    if c.chains.iter().any(|v| v == "本地宽带") { counts.broadband += 1; }
+    else if c.chains.iter().any(|v| v.eq_ignore_ascii_case("DIRECT")) { counts.direct += 1; }
+    else if !c.chains.iter().any(|v| v.to_ascii_uppercase().starts_with("REJECT")) { counts.proxy += 1; }
 }
 
 /// 将常见域名映射为普通人一眼看懂的中文/常见服务名称
@@ -164,6 +179,7 @@ fn spawn_core_guard_task(state: Arc<AppState>, stats: Arc<StdMutex<CoreStats>>) 
     tauri::async_runtime::spawn(async move {
         let mut prev_conn_bytes: HashMap<String, (u64, u64)> = HashMap::new();
         let mut consecutive_crashes: u8 = 0;
+        let mut next_entry_check = Instant::now();
         loop {
             if state.is_explicit_exit() {
                 break;
@@ -196,6 +212,16 @@ fn spawn_core_guard_task(state: Arc<AppState>, stats: Arc<StdMutex<CoreStats>>) 
                 continue;
             }
             consecutive_crashes = 0;
+            if Instant::now() >= next_entry_check {
+                let delay = match state.repair_app_entry_if_replaced() {
+                    Ok(()) => 10,
+                    Err(err) => {
+                        state.append_log(&format!("恢复直连名单入口失败：{err}"));
+                        60
+                    }
+                };
+                next_entry_check = Instant::now() + Duration::from_secs(delay);
+            }
 
             let window_open = state.window_visible.load(Ordering::Relaxed);
             if window_open {
@@ -214,13 +240,15 @@ fn spawn_core_guard_task(state: Arc<AppState>, stats: Arc<StdMutex<CoreStats>>) 
                     let mut raw_direct_delta: u64 = 0;
                     let mut hits: Vec<RecentDomainHit> = Vec::new();
 
+                    let mut app_routes = BTreeMap::new();
                     for c in conns {
+                        record_app_route(&mut app_routes, &c);
                         let prev = prev_conn_bytes.get(&c.id).copied().unwrap_or((0, 0));
                         let delta = c.upload.saturating_sub(prev.0) + c.download.saturating_sub(prev.1);
                         current_map.insert(c.id.clone(), (c.upload, c.download));
 
                         let is_direct = c.chains.iter().any(|ch| {
-                            ch.eq_ignore_ascii_case("DIRECT") || ch.eq_ignore_ascii_case("REJECT")
+                            ch == "本地宽带" || ch.eq_ignore_ascii_case("DIRECT") || ch.eq_ignore_ascii_case("REJECT")
                         });
                         if is_direct {
                             raw_direct_delta = raw_direct_delta.saturating_add(delta);
@@ -268,6 +296,8 @@ fn spawn_core_guard_task(state: Arc<AppState>, stats: Arc<StdMutex<CoreStats>>) 
                     }
                     g.connections = conn_count;
                     g.domain_hits = hits;
+                    g.app_routes = app_routes;
+                    g.routes_checked = now;
                 }
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -303,6 +333,7 @@ fn run_sampling_loop(app: AppHandle, state: Arc<AppState>, core_stats: Arc<StdMu
     let mut monitor = LocalNetMonitor::new();
     let mut tick_counter: u64 = 0;
     let mut cached_ext_proxy_port: Option<u16> = None;
+    let mut entry_lost = false;
     let mut cached_ext_tun: Option<String> = None;
     let mut was_visible = state.window_visible.load(Ordering::Relaxed);
 
@@ -318,10 +349,8 @@ fn run_sampling_loop(app: AppHandle, state: Arc<AppState>, core_stats: Arc<StdMu
         let window_open = state.window_visible.load(Ordering::Relaxed);
 
         let enabled = *state.enabled.lock().unwrap();
-        let (monitor_local, mixed_port) = {
-            let s = state.settings.lock().unwrap();
-            (s.monitor_local_when_paused, s.mixed_port)
-        };
+        let monitor_local = state.settings.lock().unwrap().monitor_local_when_paused;
+        let mixed_port = state.active_mixed_port();
         let active_node_name = state.proxies.lock().unwrap().selected_node.clone();
 
         // 窗口刚重新打开时立即刷新一次外部代理检测
@@ -329,16 +358,14 @@ fn run_sampling_loop(app: AppHandle, state: Arc<AppState>, core_stats: Arc<StdMu
         was_visible = window_open;
 
         // 每 5 轮（约 10 秒）检测一次系统代理与外部接管网卡
-        if window_open && (tick_counter == 1 || tick_counter % 5 == 0 || just_opened) {
-            if enabled {
-                cached_ext_proxy_port = None;
-                cached_ext_tun = None;
-            } else {
-                cached_ext_proxy_port = sysproxy::read_system_proxy()
-                    .ok()
-                    .filter(|sp| sp.enabled)
-                    .and_then(|sp| security::parse_proxy_port(&sp.server))
-                    .filter(|&p| p != mixed_port);
+        if window_open {
+            let app_entry = state.app_proxy_entry();
+            let system = sysproxy::read_system_proxy().ok();
+            let system_port = system.filter(|p| p.enabled).and_then(|p| sysproxy::local_proxy_port(&p.server));
+            entry_lost = app_entry.is_some_and(|(entry, _)| system_port != Some(entry));
+            cached_ext_proxy_port = system_port.filter(|p| !enabled || *p != mixed_port)
+                .or_else(|| app_entry.map(|(_, upstream)| upstream));
+            if tick_counter == 1 || tick_counter % 5 == 0 || just_opened {
                 cached_ext_tun = LocalNetMonitor::detect_conflict_tun_adapter();
             }
         }
@@ -353,6 +380,8 @@ fn run_sampling_loop(app: AppHandle, state: Arc<AppState>, core_stats: Arc<StdMu
                     direct_bps: g.direct_bps,
                     connections: g.connections,
                     domain_hits: g.domain_hits,
+                    app_routes: g.app_routes,
+                    routes_checked: g.routes_checked,
                     ..Default::default()
                 }
             }
@@ -492,6 +521,14 @@ fn run_sampling_loop(app: AppHandle, state: Arc<AppState>, core_stats: Arc<StdMu
                 tel.active_connections = active_connections;
                 tel.top_processes = top_processes;
                 tel.channels = channels;
+                let mut routes = if now - core.routes_checked <= 5 { core.app_routes.clone() } else { BTreeMap::new() };
+                if enabled || monitor_local {
+                    for (name, count) in &monitor.external_app_connections {
+                        routes.entry(name.clone()).or_default().proxy += count;
+                    }
+                }
+                tel.app_routes = routes;
+                tel.app_entry_lost = entry_lost;
                 tel.live_flows = live_flows;
                 tel.open_ports = open_ports;
             }
@@ -637,4 +674,26 @@ fn spawn_subscription_updater(sub_state: Arc<AppState>) {
             tokio::time::sleep(Duration::from_secs(1800)).await;
         }
     });
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn edge_routes_count_physical_proxy_and_unattributed_connections_separately() {
+        let mut counts = BTreeMap::new();
+        for connection in [
+            json!({"rule":"ProcessName","rulePayload":"msedge.exe","chains":["本地宽带"]}),
+            json!({"metadata":{"processPath":r"C:\Program Files\Edge\MsEdge.exe"},"chains":["上游代理"]}),
+            json!({"metadata":{"process":"msedge.exe"},"chains":["DIRECT"]}),
+            json!({"metadata":{},"chains":["本地宽带"]}),
+        ] {
+            record_app_route(&mut counts, &serde_json::from_value(connection).unwrap());
+        }
+        let edge = &counts["msedge.exe"];
+        assert_eq!((edge.broadband, edge.proxy, edge.direct), (1, 1, 1));
+        assert_eq!(counts.len(), 1);
+    }
 }

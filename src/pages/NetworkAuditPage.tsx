@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Copy,
   Globe,
@@ -9,13 +9,15 @@ import {
   RefreshCw,
 } from "lucide-react";
 
-import { writeClipboardSafe } from "../api/tauri";
+import { api, isTauriRuntime, writeClipboardSafe } from "../api/tauri";
 import { StatusPill } from "../components/StatusPill";
 import { useAppStore } from "../stores/useAppStore";
 import { formatDateTime } from "../utils/format";
 
 export function NetworkAuditPage({ onHome = false }: { onHome?: boolean }) {
-  const envReport = useAppStore((s) => s.envReport);
+  const fullReport = useAppStore((s) => s.envReport);
+  const [homeReport, setHomeReport] = useState<typeof fullReport>(null);
+  const envReport = onHome ? homeReport : fullReport;
   const webrtcReport = useAppStore((s) => s.webrtcReport);
   const inspecting = useAppStore((s) => s.loading.inspectingEnv);
   const runFullEnvCheck = useAppStore((s) => s.runFullEnvCheck);
@@ -31,6 +33,35 @@ export function NetworkAuditPage({ onHome = false }: { onHome?: boolean }) {
     }
   }, [onHome]);
 
+  const gateway = useAppStore(s => s.gateway.enabled);
+  const direct = useAppStore(s => s.gateway.directMode);
+  const entryLost = useAppStore(s => s.telemetry.appEntryLost);
+  const [refresh, setRefresh] = useState(0);
+  const [checkingIp, setCheckingIp] = useState(false);
+  const [ipError, setIpError] = useState("");
+  useEffect(() => {
+    if (!onHome || !isTauriRuntime()) return;
+    let cancelled = false;
+    let inFlight = false;
+    const check = async () => {
+      if (inFlight || document.hidden) return;
+      inFlight = true;
+      setCheckingIp(true);
+      try {
+        const report = await api.networkEnvInspect(true);
+        if (!cancelled) { setHomeReport(report); setIpError(""); }
+      } catch (e) {
+        if (!cancelled) setIpError("查询失败：" + String(e));
+      } finally {
+        inFlight = false;
+        if (!cancelled) setCheckingIp(false);
+      }
+    };
+    void check();
+    const timer = window.setInterval(check, 60000);
+    document.addEventListener("visibilitychange", check);
+    return () => { cancelled = true; window.clearInterval(timer); document.removeEventListener("visibilitychange", check); };
+  }, [onHome, gateway, direct, entryLost, refresh]);
   const handleCopyIp = async (ip: string) => {
     if (!ip) return;
     const ok = await writeClipboardSafe(ip);
@@ -48,24 +79,27 @@ export function NetworkAuditPage({ onHome = false }: { onHome?: boolean }) {
     <div className={onHome ? "hig-card p-4 space-y-3" : "space-y-6"}>
       {/* 顶部标题与刷新检测按钮 */}
       <div className="flex items-start justify-between gap-4 flex-wrap">
-        <div><h2 className="text-base font-semibold">检查网络</h2><p className="text-xs text-ink-secondary mt-1">查看 WinGate 的网络出口。要验证 Edge，请在 Edge 里重新打开查 IP 的网页。</p></div>
+        <div><h2 className="text-base font-semibold">{onHome ? "当前被认定的 IP 与归属地" : "检查网络"}</h2>
+          <p className="text-xs text-ink-secondary mt-1">{onHome ? "对照网站看到的默认出口和本地宽带出口。单个软件的线路请看下方实时连接。" : "查看电脑的网络出口、域名解析和浏览器网络检测结果。"}</p>
+          {onHome && envReport && <small className="text-ink-secondary">上次检测 {formatDateTime(envReport.checkedAt)}</small>}
+          {onHome && ipError && <p role="status" className="text-xs">{ipError}</p>}</div>
 
         <button
           type="button"
-          disabled={inspecting}
-          onClick={() => void runFullEnvCheck()}
+          disabled={onHome ? checkingIp : inspecting}
+          onClick={() => onHome ? setRefresh(n => n + 1) : void runFullEnvCheck()}
           className="inline-flex items-center gap-2 px-4 py-2 rounded-control bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-60 text-white text-[14px] font-medium transition-colors"
         >
-          {inspecting ? (
+          {(onHome ? checkingIp : inspecting) ? (
             <Loader2 className="w-4 h-4 animate-spin" />
           ) : (
             <RefreshCw className="w-4 h-4" strokeWidth={1.75} />
           )}
-          {inspecting ? "正在检查…" : envReport || webrtcReport ? "重新检测" : "开始检查"}
+          {(onHome ? checkingIp : inspecting) ? "正在检查…" : envReport || webrtcReport ? "重新检测" : "开始检查"}
         </button>
       </div>
 
-      {(!onHome || inspecting || envReport || webrtcReport) && <>
+      {!onHome && <>
       {/* 当前出口状态简条（不再重复堆叠总览页的接管开关） */}
       <section className="hig-card px-5 py-4 flex items-center justify-between gap-4 flex-wrap">
         <div className="space-y-1 min-w-0">
@@ -88,16 +122,17 @@ export function NetworkAuditPage({ onHome = false }: { onHome?: boolean }) {
         )}
       </section>
 
+      </>}
       {/* 1. 当前被认定的 IP 在哪儿（双出口对比） */}
       <section className="space-y-3">
-        <div className="flex items-center gap-2">
+        {!onHome && <div className="flex items-center gap-2">
           <MapPin className="w-4 h-4 text-[var(--accent)]" strokeWidth={1.75} />
           <h2 className="text-[15px] font-semibold text-ink">
             当前被认定的 IP 与归属地
           </h2>
-        </div>
+        </div>}
 
-        <div className="grid grid-cols-2 gap-3.5">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
           {/* 当前实际出口（海外/网站认定的位置） */}
           <div className="hig-card p-5 space-y-3 border-[var(--accent)]/35">
             <div className="flex items-center justify-between gap-2">
@@ -111,7 +146,7 @@ export function NetworkAuditPage({ onHome = false }: { onHome?: boolean }) {
               )}
             </div>
 
-            {inspecting && !envReport ? (
+            {(onHome ? checkingIp : inspecting) && !envReport ? (
               <div className="py-5 flex items-center gap-2 text-[13px] text-ink-secondary">
                 <Loader2 className="w-4 h-4 animate-spin" />
                 正在查询当前出口位置...
@@ -164,12 +199,12 @@ export function NetworkAuditPage({ onHome = false }: { onHome?: boolean }) {
           <div className="hig-card p-5 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[13px] font-medium text-ink-secondary">
-                国内宽带直连出口（你的真实宽带）
+                本地宽带出口（绑定网卡探测）
               </span>
               <StatusPill tone="neutral">直连探测</StatusPill>
             </div>
 
-            {inspecting && !envReport ? (
+            {(onHome ? checkingIp : inspecting) && !envReport ? (
               <div className="py-5 flex items-center gap-2 text-[13px] text-ink-secondary">
                 <Loader2 className="w-4 h-4 animate-spin" />
                 正在查询国内宽带位置...
@@ -178,7 +213,7 @@ export function NetworkAuditPage({ onHome = false }: { onHome?: boolean }) {
               <>
                 <div className="flex items-center gap-3">
                   <span className="text-[28px] leading-none">
-                    {envReport.domesticIp.flag || "🇨🇳"}
+                    {envReport.domesticIp.flag || "🌐"}
                   </span>
                   <div className="min-w-0">
                     <div className="text-[17px] font-semibold text-ink truncate">
@@ -189,10 +224,10 @@ export function NetworkAuditPage({ onHome = false }: { onHome?: boolean }) {
                       ]
                         .filter(Boolean)
                         .filter((v, idx, arr) => arr.indexOf(v) === idx)
-                        .join(" · ") || "中国"}
+                        .join(" · ") || "归属地未知"}
                     </div>
                     <div className="text-[12px] text-ink-secondary truncate mt-0.5">
-                      运营商：{envReport.domesticIp.isp || "国内宽带"}
+                      运营商：{envReport.domesticIp.isp || "未知"}
                     </div>
                   </div>
                 </div>
@@ -220,6 +255,7 @@ export function NetworkAuditPage({ onHome = false }: { onHome?: boolean }) {
         </div>
       </section>
 
+      {!onHome && <>
       {/* 2. WebRTC 泄露实时检测（精确展示每个泄露公网 IP 在哪儿） */}
       <section className="hig-card p-5 space-y-4">
         <div className="flex items-start justify-between gap-4">
