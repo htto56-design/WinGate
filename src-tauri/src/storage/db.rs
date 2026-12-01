@@ -120,6 +120,9 @@ impl Database {
                 "bypass_wechat" => settings.bypass_wechat = v != "false",
                 "bypass_edge" => settings.bypass_edge = v != "false",
                 "bypass_qq" => settings.bypass_qq = v != "false",
+                "paused_direct_processes" => {
+                    settings.paused_direct_processes = serde_json::from_str(&v).unwrap_or_default();
+                }
                 "custom_direct_processes" => {
                     if let Ok(list) = serde_json::from_str::<Vec<String>>(&v) {
                         settings.custom_direct_processes = list;
@@ -163,6 +166,7 @@ impl Database {
             ("bypass_edge", settings.bypass_edge.to_string()),
             ("bypass_qq", settings.bypass_qq.to_string()),
             ("custom_direct_processes", custom_procs_json),
+            ("paused_direct_processes", serde_json::to_string(&settings.paused_direct_processes)?),
         ];
         for (k, v) in pairs {
             tx.execute(
@@ -454,6 +458,7 @@ mod tests {
         settings.bypass_edge = false;
         settings.bypass_qq = false;
         settings.custom_direct_processes = vec!["baidunetdisk.exe".into()];
+        settings.paused_direct_processes = vec!["example.exe".into()];
         db.save_settings(&settings).unwrap();
 
         let reloaded = db.load_settings().unwrap();
@@ -464,6 +469,7 @@ mod tests {
         assert!(!reloaded.bypass_qq);
         assert!(!reloaded.bypass_edge);
         assert_eq!(reloaded.custom_direct_processes, vec!["baidunetdisk.exe"]);
+        assert_eq!(reloaded.paused_direct_processes, vec!["example.exe"]);
 
         let rule = PersonalRule {
             id: "r1".into(),

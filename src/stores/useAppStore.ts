@@ -33,6 +33,7 @@ const defaultSettings: AppSettings = {
   bypassQq: true,
   bypassEdge: true,
   customDirectProcesses: [],
+  pausedDirectProcesses: [],
 };
 
 const defaultGateway: GatewaySnapshot = {
@@ -299,6 +300,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           set({ gateway: { ...defaultGateway, ...gw } });
           void get().refreshForceTakeover();
         }
+      })),
+      safeListen(() => api.onExitError(message => {
+        if (!signal.aborted) get().pushToast("error", message);
       })),
       safeListen(() => api.onRescueDone((report) => {
         if (signal.aborted) return;

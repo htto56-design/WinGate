@@ -595,6 +595,7 @@ pub async fn crash_banner_dismiss(state: State<'_, Arc<AppState>>) -> Result<(),
 
 #[tauri::command]
 pub async fn settings_update(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     mut settings: AppSettings,
 ) -> Result<AppSettings, String> {
@@ -627,22 +628,17 @@ pub async fn settings_update(
         || settings.bypass_qq != prev.bypass_qq
         || settings.custom_direct_processes != prev.custom_direct_processes;
 
-    *state.settings.lock().unwrap() = settings.clone();
-    let result = async {
-        if need_reload { state.apply_runtime_policy_change().await?; }
-        state.db.save_settings(&settings)
-    }.await;
-    if let Err(err) = result {
-        *state.settings.lock().unwrap() = prev.clone();
-        if need_reload {
-            if let Err(rollback) = state.apply_runtime_policy_change().await {
-                return Err(format!("保存失败：{err}；重新应用原规则失败：{rollback}"));
-            }
-        }
+    let was_enabled = *state.enabled.lock().unwrap();
+    if let Err(err) = state.save_policy_settings(&settings, need_reload).await {
         if settings.auto_start != prev.auto_start {
             autostart::set_auto_start(prev.auto_start).map_err(map_err)?;
         }
         return Err(err.to_string());
+    }
+    if was_enabled != *state.enabled.lock().unwrap() {
+        use tauri::Emitter;
+        refresh_tray_menu(&app, &state);
+        let _ = app.emit("wingate://state-changed", state.gateway_snapshot());
     }
     Ok(settings)
 }

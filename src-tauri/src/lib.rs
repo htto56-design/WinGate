@@ -8,7 +8,6 @@ pub mod windows;
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -31,29 +30,22 @@ fn load_tray_icon(enabled: bool) -> Option<tauri::image::Image<'static>> {
     tauri::image::Image::from_bytes(bytes).ok()
 }
 
-/// 彻底退出（绝不卡死）：
-/// 1. 立即隐藏窗口给用户即时反馈 2. 移除托盘图标
-/// 3. 后台保存全部流量历史、结束全部相关进程后直接结束主进程
-/// 4. 看门狗 2 秒后强制结束，保证任何情况下都能退出
 pub fn trigger_clean_exit(app: AppHandle, state: Arc<AppState>) {
-    if state.is_explicit_exit() {
-        return;
-    }
-    state.mark_explicit_exit();
-    state.window_visible.store(false, Ordering::SeqCst);
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.hide();
-    }
-    let _ = app.remove_tray_by_id(TRAY_ID);
-
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_millis(2000));
-        std::process::exit(0);
-    });
+    if state.exit_pending.swap(true, Ordering::SeqCst) { return; }
     std::thread::spawn(move || {
-        state.shutdown_all_processes_and_save_history();
-        state.append_log("已保存历史记录并结束全部进程，退出");
-        std::process::exit(0);
+        match state.shutdown_all_processes_and_save_history() {
+            Ok(()) => {
+                state.append_log("已恢复网络并回收 WinGate 代理进程，退出");
+                app.exit(0);
+            }
+            Err(err) => {
+                state.exit_pending.store(false, Ordering::SeqCst);
+                let message = format!("退出未完成：{err}");
+                state.append_log(&message);
+                show_or_recreate_main_window(&app);
+                let _ = app.emit("wingate://exit-error", message);
+            }
+        }
     });
 }
 
@@ -287,9 +279,10 @@ pub fn run() {
                 let minimize_to_tray = state.settings.lock().unwrap().minimize_to_tray;
                 // 永远只隐藏窗口，绝不在托盘运行时销毁 WebView2（销毁会导致界面卡死无法关闭）
                 api.prevent_close();
-                let _ = window.hide();
-                state.window_visible.store(false, Ordering::SeqCst);
-                if !minimize_to_tray {
+                if minimize_to_tray {
+                    let _ = window.hide();
+                    state.window_visible.store(false, Ordering::SeqCst);
+                } else {
                     trigger_clean_exit(window.app_handle().clone(), state);
                 }
             }

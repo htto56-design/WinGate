@@ -37,11 +37,7 @@ struct CoreStats {
 }
 
 fn record_app_route(routes: &mut BTreeMap<String, AppRouteCounts>, c: &crate::core::mihomo::RawConnectionItem) {
-    let process_rule = c.rule.eq_ignore_ascii_case("ProcessName");
-    let name = [&c.metadata.process, &c.metadata.process_path].into_iter()
-        .find(|v| !v.is_empty()).map(String::as_str)
-        .or_else(|| process_rule.then_some(c.rule_payload.as_str())).unwrap_or("");
-    let exe = name.rsplit(['/', '\\']).next().unwrap_or("").to_lowercase();
+    let exe = c.process_name();
     if !exe.ends_with(".exe") || c.chains.is_empty() { return; }
     let counts = routes.entry(exe).or_default();
     if c.chains.iter().any(|v| v == "本地宽带") { counts.broadband += 1; }

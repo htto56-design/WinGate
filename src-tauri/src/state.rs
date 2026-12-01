@@ -99,6 +99,7 @@ impl AppPaths {
 /// 正在运行的外部代理端口强制接管上下文（用于白名单实时热重载，无需中断接管）
 #[derive(Debug, Clone)]
 struct ActiveExternalTakeoverContext {
+    list_owned: bool,
     use_system_proxy: bool,
     target_port: u16,
     target_protocol: String,
@@ -118,6 +119,16 @@ fn app_resume_port(saved: Option<&str>, current: Option<u16>) -> Option<u16> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ExternalMode { Automatic, SystemProxy, AppList }
+
+impl AppSettings {
+    fn active_direct_apps(&self) -> Vec<String> {
+        collect_direct_whitelist_processes(self.direct_app_whitelist_enabled, self.bypass_wechat,
+            self.bypass_qq, self.bypass_edge, &self.custom_direct_processes)
+    }
+}
+
 const RESUME_APP_ROUTES: &str = "resume_app_routes";
 const DIRECT_BACKUP_KEY: &str = "direct_connection_backup";
 const DIRECT_ONLY: u32 = 1; // WinINet PROXY_TYPE_DIRECT
@@ -129,6 +140,8 @@ struct DirectBackup {
     takeover: Option<(String, u16, String)>,
     #[serde(default)]
     use_system_proxy: bool,
+    #[serde(default)]
+    list_owned: bool,
     previous_system_proxy: Option<sysproxy::SystemProxyState>,
 }
 
@@ -146,7 +159,7 @@ pub struct AppState {
     pub last_error: Mutex<Option<String>>,
     pub unclean_exit_detected: AtomicBool,
     pub explicit_exit: AtomicBool,
-    pub shutdown_done: AtomicBool,
+    pub exit_pending: AtomicBool,
     /// 主窗口当前是否可见（关闭到托盘时为 false，后台改为极轻量采样）
     pub window_visible: AtomicBool,
     pub proxies: Mutex<ProxyOverview>,
@@ -254,7 +267,7 @@ impl AppState {
             last_error: Mutex::new(None),
             unclean_exit_detected: AtomicBool::new(unclean),
             explicit_exit: AtomicBool::new(false),
-            shutdown_done: AtomicBool::new(false),
+            exit_pending: AtomicBool::new(false),
             window_visible: AtomicBool::new(true),
             proxies: Mutex::new(ProxyOverview::default()),
             telemetry: Mutex::new(telemetry),
@@ -345,50 +358,14 @@ impl AppState {
         self.db.get_today_traffic_split().ok()
     }
 
-    /// 彻底退出清理例程（保证仅执行一次，不在 UI 主线程卡死）：
-    /// 1. 立即保存全部流量历史记录并安全提交数据库
-    /// 2. 结束当前及所有由 WinGate 启动的加速核心子进程
-    /// 3. 仅当 WinGate 修改过代理或虚拟网卡时恢复默认网络
-    pub fn shutdown_all_processes_and_save_history(&self) {
-        if self.shutdown_done.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        self.append_log("开始彻底退出：保存流量历史并结束相关进程");
-
-        // 1. 保留历史记录：先把尚未落盘的流量完整写入 SQLite
+    pub fn shutdown_all_processes_and_save_history(&self) -> Result<()> {
+        let _guard = self.op_lock.blocking_lock();
+        self.stop_gateway_inner(true)?;
+        self.mark_explicit_exit();
+        LocalNetMonitor::terminate_wingate_mihomo_processes(&self.paths.mihomo_bin);
         let _ = self.flush_pending_traffic_to_db();
         self.db.checkpoint_wal();
-
-        // 2. 记录状态并关闭全部 WinGate 相关子进程
-        let was_enabled = *self.enabled.lock().unwrap();
-        let was_takeover = self.force_takeover.lock().unwrap().enabled;
-
-        *self.enabled.lock().unwrap() = false;
-        *self.status.lock().unwrap() = CoreStatus::Paused;
-        *self.active_external_takeover.lock().unwrap() = None;
-        {
-            let mut ft = self.force_takeover.lock().unwrap();
-            ft.enabled = false;
-            ft.target_label = "未开启".into();
-        }
-
-        self.mihomo.lock().unwrap().stop_process();
-        LocalNetMonitor::terminate_wingate_mihomo_processes(&self.paths.mihomo_bin);
-
-        // 3. 仅当 WinGate 开启过代理或强接管时恢复网络，避免纯监控退出时触发无谓系统广播
-        let saved_proxy = self.saved_sysproxy_before_takeover.lock().unwrap().take();
-        if was_takeover {
-            if let Some(prev) = saved_proxy {
-                let _ = sysproxy::restore_system_proxy(&prev);
-            }
-        } else if was_enabled || was_takeover {
-            let _ = sysproxy::clear_system_proxy();
-        }
-
-        if was_takeover {
-            let _ = rescue::flush_system_dns();
-        }
-        self.clear_sentinel();
+        Ok(())
     }
 
     pub fn preload_active_subscription_preview(&self) -> Result<()> {
@@ -443,13 +420,7 @@ impl AppState {
             None
         };
 
-        let direct_whitelist_processes = collect_direct_whitelist_processes(
-            settings.direct_app_whitelist_enabled,
-            settings.bypass_wechat,
-            settings.bypass_qq,
-            settings.bypass_edge,
-            &settings.custom_direct_processes,
-        );
+        let direct_whitelist_processes = settings.active_direct_apps();
 
         Ok(SynthesisParams {
             mixed_port: settings.mixed_port,
@@ -551,6 +522,8 @@ impl AppState {
     }
 
     async fn start_gateway_locked(&self) -> Result<()> {
+        let mut previous_proxy = sysproxy::read_system_proxy()?;
+        previous_proxy.flags = Some(sysproxy::connection_flags(None)?);
         let active_sub = self.read_active_raw_subscription()?;
         if active_sub.is_none() {
             return Err(anyhow!("尚未添加订阅线路，请先在「我的线路」中导入订阅"));
@@ -599,12 +572,14 @@ impl AppState {
 
         let mixed_port = self.settings.lock().unwrap().mixed_port;
         if let Err(err) = sysproxy::enable_system_proxy(mixed_port) {
+            sysproxy::restore_on_stop(Some(previous_proxy.clone()), mixed_port, false)?;
             self.mihomo.lock().unwrap().stop_process();
             *self.status.lock().unwrap() = CoreStatus::Error;
             *self.last_error.lock().unwrap() = Some(format!("开启系统加速通道失败：{}", err));
             return Err(anyhow!("开启系统加速通道失败，请稍后重试"));
         }
 
+        self.saved_sysproxy_before_takeover.lock().unwrap().get_or_insert(previous_proxy);
         self.write_sentinel();
         *self.enabled.lock().unwrap() = true;
         *self.status.lock().unwrap() = CoreStatus::Running;
@@ -635,34 +610,31 @@ impl AppState {
     pub async fn stop_gateway(&self) -> Result<()> {
         let _guard = self.op_lock.lock().await;
         self.db.set_meta_value(RESUME_APP_ROUTES, "")?;
-        self.stop_gateway_inner(true);
+        self.stop_gateway_inner(true)?;
         Ok(())
     }
 
-    fn stop_gateway_inner(&self, restore_proxy: bool) {
+    fn stop_gateway_inner(&self, restore_proxy: bool) -> Result<()> {
         let was_enabled = *self.enabled.lock().unwrap();
         let was_takeover = self.force_takeover.lock().unwrap().enabled;
+        if restore_proxy && (was_enabled || was_takeover) {
+            let previous = self.saved_sysproxy_before_takeover.lock().unwrap().clone();
+            let managed_tun = was_takeover && self.app_proxy_entry().is_none();
+            sysproxy::restore_on_stop(previous, self.active_mixed_port(), managed_tun)?;
+        }
+        self.mihomo.lock().unwrap().stop_process();
         *self.enabled.lock().unwrap() = false;
         *self.status.lock().unwrap() = CoreStatus::Paused;
         *self.active_external_takeover.lock().unwrap() = None;
+        *self.saved_sysproxy_before_takeover.lock().unwrap() = None;
         {
             let mut ft = self.force_takeover.lock().unwrap();
             ft.enabled = false;
             ft.target_label = "未开启".into();
         }
-        self.mihomo.lock().unwrap().stop_process();
-        let saved_proxy = self.saved_sysproxy_before_takeover.lock().unwrap().take();
-        if restore_proxy && was_takeover {
-            if let Some(prev) = saved_proxy {
-                let _ = sysproxy::restore_system_proxy(&prev);
-            }
-        } else if restore_proxy && (was_enabled || was_takeover) {
-            let _ = sysproxy::clear_system_proxy();
-        }
-        if was_takeover {
-            let _ = rescue::flush_system_dns();
-        }
+        if was_takeover { let _ = rescue::flush_system_dns(); }
         self.clear_sentinel();
+        Ok(())
     }
 
     async fn probe_local_proxy_port(port: u16, requested_proto: &str) -> Result<String> {
@@ -749,13 +721,13 @@ impl AppState {
 
         if !enabled {
             self.db.set_meta_value(RESUME_APP_ROUTES, "")?;
-            self.stop_gateway_inner(true);
+            self.stop_gateway_inner(true)?;
             return Ok(self.force_takeover_snapshot());
         }
 
         self.ensure_proxy_allowed()?;
         self.db.set_meta_value(RESUME_APP_ROUTES, "")?;
-        self.start_takeover_locked(target_kind, target_port, target_protocol, false).await
+        self.start_takeover_locked(target_kind, target_port, target_protocol, ExternalMode::Automatic).await
     }
 
     pub fn app_proxy_entry(&self) -> Option<(u16, u16)> {
@@ -763,22 +735,50 @@ impl AppState {
             .map(|ctx| (ctx.mixed_port, ctx.target_port))
     }
 
+    fn list_owns_core(&self) -> bool {
+        self.active_external_takeover.lock().unwrap().as_ref().is_some_and(|ctx| ctx.list_owned)
+    }
+
+    // Called with op_lock held; persist first so a database failure can't tear down a working session.
+    pub async fn save_policy_settings(&self, settings: &AppSettings, reload: bool) -> Result<()> {
+        self.db.save_settings(settings)?;
+        let previous = std::mem::replace(&mut *self.settings.lock().unwrap(), settings.clone());
+        if !reload { return Ok(()); }
+        let names = |s: &AppSettings| s.active_direct_apps().into_iter().map(|n| n.to_lowercase()).collect::<std::collections::HashSet<_>>();
+        let changed = (previous.mixed_port == settings.mixed_port)
+            .then(|| names(&previous).symmetric_difference(&names(settings)).cloned().collect());
+        let result = if self.list_owns_core() && settings.active_direct_apps().is_empty() {
+            self.stop_gateway_inner(true)
+        } else {
+            self.apply_runtime_policy_change(changed.as_ref()).await
+        };
+        if let Err(err) = result {
+            *self.settings.lock().unwrap() = previous.clone();
+            self.db.save_settings(&previous).context("写回原设置失败")?;
+            self.apply_runtime_policy_change(changed.as_ref()).await.context("恢复原分流规则失败")?;
+            return Err(err);
+        }
+        Ok(())
+    }
+
     pub async fn apply_app_routes(&self) -> Result<()> {
         let _guard = self.op_lock.lock().await;
         self.ensure_proxy_allowed()?;
-        anyhow::ensure!(self.settings.lock().unwrap().direct_app_whitelist_enabled, "请先开启直连名单");
+        anyhow::ensure!(!self.settings.lock().unwrap().active_direct_apps().is_empty(), "请先选择要走本地网络的软件");
         if let Some((entry, _)) = self.app_proxy_entry() {
-            sysproxy::claim_app_proxy(entry)?;
+            let current = sysproxy::read_system_proxy()?;
+            if !current.enabled || sysproxy::local_proxy_port(&current.server) != Some(entry)
+                || sysproxy::connection_flags(None)? & 15 != 3 {
+                sysproxy::claim_app_proxy(entry)?;
+            }
         } else if !*self.enabled.lock().unwrap() {
             let proxy = sysproxy::read_system_proxy()?;
             let port = proxy.enabled.then(|| sysproxy::local_proxy_port(&proxy.server)).flatten()
                 .context("未检测到唯一的本机系统代理，请在「电脑代理」选择来源并开启")?;
-            self.start_takeover_locked(Some("external_port".into()), Some(port), Some("auto".into()), true).await?;
-        } else {
-            self.apply_runtime_policy_change().await?;
+            self.start_takeover_locked(Some("external_port".into()), Some(port), Some("auto".into()), ExternalMode::AppList).await?;
         }
-        if let Some((_, upstream)) = self.app_proxy_entry() {
-            self.db.set_meta_value(RESUME_APP_ROUTES, &upstream.to_string())?;
+        if let Some(context) = self.active_external_takeover.lock().unwrap().as_ref().filter(|ctx| ctx.list_owned) {
+            self.db.set_meta_value(RESUME_APP_ROUTES, &context.target_port.to_string())?;
         }
         Ok(())
     }
@@ -799,35 +799,34 @@ impl AppState {
 
     pub async fn resume_app_routes(&self) -> Result<bool> {
         let _guard = self.op_lock.lock().await;
+        if self.exit_pending.load(Ordering::SeqCst) { return Ok(false); }
         let previous = self.db.get_meta_value(RESUME_APP_ROUTES)?;
         if *self.enabled.lock().unwrap() || self.direct_backup()?.is_some() { return Ok(false); }
         let settings = self.settings.lock().unwrap().clone();
-        if collect_direct_whitelist_processes(settings.direct_app_whitelist_enabled,
-            settings.bypass_wechat, settings.bypass_qq, settings.bypass_edge,
-            &settings.custom_direct_processes).is_empty() { return Ok(false); }
+        if settings.active_direct_apps().is_empty() { return Ok(false); }
         // A fresh install has preset defaults too. Only migrate a list already saved on disk.
         if previous.is_none() && self.db.get_meta_value("bypass_edge")?.is_none() { return Ok(false); }
         let proxy = sysproxy::read_system_proxy()?;
         let current = proxy.enabled.then(|| sysproxy::local_proxy_port(&proxy.server)).flatten();
         let Some(port) = app_resume_port(previous.as_deref(), current) else { return Ok(false); };
-        self.start_takeover_locked(Some("external_port".into()), Some(port), Some("auto".into()), true).await?;
+        self.start_takeover_locked(Some("external_port".into()), Some(port), Some("auto".into()), ExternalMode::AppList).await?;
         self.db.set_meta_value(RESUME_APP_ROUTES, &port.to_string())?;
         self.append_log(&format!("已恢复软件直连名单：Windows 入口 {}，原代理端口 {port}", self.active_mixed_port()));
         Ok(true)
     }
 
     async fn start_takeover_locked(
-        &self, target_kind: Option<String>, target_port: Option<u16>, target_protocol: Option<String>, prefer_system_proxy: bool,
+        &self, target_kind: Option<String>, target_port: Option<u16>, target_protocol: Option<String>, external_mode: ExternalMode,
     ) -> Result<ForceTakeoverStatus> {
-        if !self.is_admin {
+        let kind = target_kind.unwrap_or_else(|| self.force_takeover.lock().unwrap().target_kind.clone());
+        let conflict = LocalNetMonitor::detect_conflict_tun_adapter();
+        let use_system_proxy = kind == "external_port" && (external_mode != ExternalMode::Automatic || conflict.is_some());
+        if !use_system_proxy && !self.is_admin {
             return Err(anyhow!(
                 "当前未获得管理员权限，无法创建全局接管网卡；请退出后右键「以管理员身份运行」WinGate"
             ));
         }
 
-        let kind = target_kind.unwrap_or_else(|| self.force_takeover.lock().unwrap().target_kind.clone());
-        let conflict = LocalNetMonitor::detect_conflict_tun_adapter();
-        let use_system_proxy = kind == "external_port" && (prefer_system_proxy || conflict.is_some());
         if let Some(conflict) = conflict.filter(|_| !use_system_proxy) {
             return Err(anyhow!(
                 "检测到其他软件已开启虚拟接管（{}）。请先在原软件里关闭它的接管模式（保留代理端口即可），再点此开启。",
@@ -836,7 +835,7 @@ impl AppState {
         }
 
         ensure_geo_files(&self.paths.resources_dir, &self.paths.runtime_dir)?;
-        if !self.paths.runtime_dir.join("wintun.dll").exists() {
+        if !use_system_proxy && !self.paths.runtime_dir.join("wintun.dll").exists() {
             return Err(anyhow!("缺少虚拟网卡组件，请确认 resources 文件夹完整"));
         }
 
@@ -961,13 +960,7 @@ impl AppState {
             let dns_port = pick_free_loopback_port(1053);
 
             let settings = self.settings.lock().unwrap().clone();
-            let direct_whitelist = collect_direct_whitelist_processes(
-                settings.direct_app_whitelist_enabled,
-                settings.bypass_wechat,
-                settings.bypass_qq,
-                settings.bypass_edge,
-                &settings.custom_direct_processes,
-            );
+            let direct_whitelist = settings.active_direct_apps();
 
             let yaml = synthesize_force_port_takeover_yaml(&ForcePortTakeoverParams {
                 use_system_proxy,
@@ -1015,6 +1008,7 @@ impl AppState {
             }
 
             *self.active_external_takeover.lock().unwrap() = Some(ActiveExternalTakeoverContext {
+                list_owned: external_mode == ExternalMode::AppList,
                 use_system_proxy,
                 target_port: port,
                 target_protocol: detected_proto.clone(),
@@ -1046,7 +1040,7 @@ impl AppState {
             sysproxy::connection_flags(Some(DIRECT_ONLY)).map(|_| ())
         };
         if let Err(err) = proxy_change {
-            self.stop_gateway_inner(true);
+            self.stop_gateway_inner(true)?;
             return Err(err.context("切换 Windows 代理入口失败"));
         }
 
@@ -1059,7 +1053,7 @@ impl AppState {
 
     /// 运行中修改白名单或端口时实时热重载
     // 调用方在保存设置、重载与回滚期间持有 op_lock。
-    pub async fn apply_runtime_policy_change(&self) -> Result<()> {
+    async fn apply_runtime_policy_change(&self, changed: Option<&std::collections::HashSet<String>>) -> Result<()> {
 
         let is_running = *self.enabled.lock().unwrap() && self.mihomo.lock().unwrap().is_alive();
         let ext_ctx = {
@@ -1078,13 +1072,7 @@ impl AppState {
                     (ctrl.controller_port, ctrl.secret.clone())
                 };
                 let settings = self.settings.lock().unwrap().clone();
-                let direct_whitelist = collect_direct_whitelist_processes(
-                    settings.direct_app_whitelist_enabled,
-                    settings.bypass_wechat,
-                    settings.bypass_qq,
-                    settings.bypass_edge,
-                    &settings.custom_direct_processes,
-                );
+                let direct_whitelist = settings.active_direct_apps();
                 let yaml = synthesize_force_port_takeover_yaml(&ForcePortTakeoverParams {
                     use_system_proxy: ctx.use_system_proxy,
                     target_port: ctx.target_port,
@@ -1115,7 +1103,7 @@ impl AppState {
                     )?;
                     api.wait_until_ready(Duration::from_secs(5)).await?;
                 }
-                api.close_all_connections().await;
+                api.reconnect_changed_apps(changed).await?;
                 let _ = rescue::flush_system_dns();
                 return Ok(());
             }
@@ -1123,7 +1111,7 @@ impl AppState {
             if self.read_active_raw_subscription()?.is_some() {
                 self.rebuild_and_apply_config(None).await?;
                 let api = self.api_client();
-                api.close_all_connections().await;
+                api.reconnect_changed_apps(changed).await?;
                 if self.force_takeover.lock().unwrap().enabled {
                     let _ = rescue::flush_system_dns();
                 }
@@ -1141,6 +1129,7 @@ impl AppState {
     }
 
     fn ensure_proxy_allowed(&self) -> Result<()> {
+        anyhow::ensure!(!self.exit_pending.load(Ordering::SeqCst), "WinGate 正在退出");
         anyhow::ensure!(self.direct_backup()?.is_none(), "请先在网络总览关闭「一键直连」");
         Ok(())
     }
@@ -1165,6 +1154,7 @@ impl AppState {
                 let backup = DirectBackup {
                     flags: original_flags, gateway_running, takeover,
                     use_system_proxy: self.app_proxy_entry().is_some(),
+                    list_owned: self.list_owns_core(),
                     previous_system_proxy: self.saved_sysproxy_before_takeover.lock().unwrap().clone(),
                 };
                 self.db.set_meta_value(DIRECT_BACKUP_KEY, &serde_json::to_string(&backup)?)?;
@@ -1173,7 +1163,7 @@ impl AppState {
                 if saved.is_none() { self.db.set_meta_value(DIRECT_BACKUP_KEY, "")?; }
                 return Err(err);
             }
-            self.stop_gateway_inner(false);
+            self.stop_gateway_inner(false)?;
             return Ok(());
         }
 
@@ -1183,7 +1173,16 @@ impl AppState {
         }
         let restore = async {
             if let Some((kind, port, protocol)) = backup.takeover {
-                self.start_takeover_locked(Some(kind), Some(port), Some(protocol), backup.use_system_proxy).await?;
+                if backup.list_owned && self.settings.lock().unwrap().active_direct_apps().is_empty() {
+                    if let Some(prev) = backup.previous_system_proxy {
+                        let target = sysproxy::usable_exit_proxy(prev, self.active_mixed_port(), sysproxy::loopback_listening);
+                        sysproxy::restore_system_proxy(&target)?;
+                    }
+                    return self.db.set_meta_value(DIRECT_BACKUP_KEY, "");
+                }
+                let external_mode = if backup.list_owned { ExternalMode::AppList }
+                    else if backup.use_system_proxy { ExternalMode::SystemProxy } else { ExternalMode::Automatic };
+                self.start_takeover_locked(Some(kind), Some(port), Some(protocol), external_mode).await?;
                 *self.saved_sysproxy_before_takeover.lock().unwrap() = backup.previous_system_proxy;
             } else if backup.gateway_running {
                 self.start_gateway_locked().await?;
@@ -1193,7 +1192,7 @@ impl AppState {
             Ok::<_, anyhow::Error>(())
         }.await;
         if let Err(err) = restore {
-            self.stop_gateway_inner(false);
+            self.stop_gateway_inner(false)?;
             flags(Some(DIRECT_ONLY))?;
             return Err(err.context("原代理未能恢复，已保留直连，可稍后重试"));
         }
@@ -1445,6 +1444,112 @@ mod tests {
         assert_eq!(current.get(), DIRECT_ONLY);
         drop(state);
         std::fs::remove_dir_all(paths.data_dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    async fn edge_asn(profile: &std::path::Path) -> Result<u64> {
+        let edge = std::path::PathBuf::from(std::env::var_os("ProgramFiles(x86)").context("找不到 Edge 安装位置")?)
+            .join("Microsoft/Edge/Application/msedge.exe");
+        let output = tokio::time::timeout(Duration::from_secs(40), tokio::process::Command::new(edge)
+            .args(["--headless=new", "--disable-gpu", "--no-first-run", "--dump-dom"])
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg("https://my.ippure.com/v1/info").kill_on_drop(true).output()).await??;
+        let html = String::from_utf8_lossy(&output.stdout);
+        let (_, pre) = html.split_once("<pre").context("Edge 未收到 IPPure 响应")?;
+        let (_, content) = pre.split_once('>').context("响应缺少 JSON")?;
+        let (json, _) = content.split_once("</pre>").context("响应不完整")?;
+        serde_json::from_str::<serde_json::Value>(json)?["asn"].as_u64().context("响应缺少 ASN")
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "Live Windows proxy lifecycle test. Requires an active local upstream and an idle WinGate."]
+    async fn live_app_switch_releases_owned_core_and_restores_network() -> Result<()> {
+        use std::path::Path;
+        struct Restore(sysproxy::SystemProxyState);
+        impl Drop for Restore {
+            fn drop(&mut self) { let _ = sysproxy::restore_system_proxy(&self.0); }
+        }
+
+        let mut original = sysproxy::read_system_proxy()?;
+        original.flags = Some(sysproxy::connection_flags(None)?);
+        let upstream = sysproxy::local_proxy_port(&original.server).context("需要本机上游代理")?;
+        anyhow::ensure!(original.enabled && sysproxy::loopback_listening(upstream), "上游未运行");
+        let paths = test_paths();
+        let resources = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+        std::fs::create_dir_all(&paths.resources_dir)?;
+        for file in ["mihomo.exe", "country.mmdb", "geoip.dat", "geosite.dat", "wintun.dll"] {
+            std::fs::copy(resources.join(file), paths.resources_dir.join(file))?;
+        }
+        let state = AppState::initialize_at(paths.clone())?;
+        let restore = Restore(original.clone());
+        let mut settings = state.settings.lock().unwrap().clone();
+        settings.mixed_port = pick_free_loopback_port(27897);
+        settings.bypass_wechat = false;
+        settings.bypass_qq = false;
+
+        let verify_edge = std::env::var_os("WINGATE_LIVE_VERIFY_EDGE").is_some();
+        let baseline = if verify_edge { Some(edge_asn(&paths.data_dir.join("edge-before")).await?) } else { None };
+        for round in 1..=3 {
+            settings.direct_app_whitelist_enabled = true;
+            settings.bypass_edge = true;
+            settings.custom_direct_processes = vec!["example.exe".into()];
+            state.save_policy_settings(&settings, true).await?;
+            state.apply_app_routes().await?;
+            let entry = state.active_mixed_port();
+            assert_eq!(sysproxy::local_proxy_port(&sysproxy::read_system_proxy()?.server), Some(entry));
+            assert!(state.mihomo.lock().unwrap().is_alive());
+
+            if let Some(proxy_asn) = baseline {
+                let direct = edge_asn(&paths.data_dir.join(format!("edge-direct-{round}"))).await?;
+                anyhow::ensure!(direct != proxy_asn, "Edge 出口与原代理相同");
+                println!("round {round}: Edge on AS{direct}, original AS{proxy_asn}");
+            }
+            settings.bypass_edge = false;
+            state.save_policy_settings(&settings, true).await?;
+            let rules = std::fs::read_to_string(paths.runtime_yaml_path())?;
+            assert!(!rules.contains("PROCESS-NAME,msedge.exe,"));
+            assert!(rules.contains("PROCESS-NAME,example.exe,本地宽带"));
+            assert!(sysproxy::loopback_listening(entry));
+            if let Some(proxy_asn) = baseline {
+                assert_eq!(edge_asn(&paths.data_dir.join(format!("edge-off-{round}"))).await?, proxy_asn);
+                println!("round {round}: switching only Edge off returned Edge to AS{proxy_asn}");
+            }
+
+            if round == 2 {
+                settings.paused_direct_processes = std::mem::take(&mut settings.custom_direct_processes);
+            } else {
+                settings.direct_app_whitelist_enabled = false;
+            }
+            state.save_policy_settings(&settings, true).await?;
+            assert!(!state.mihomo.lock().unwrap().is_alive());
+            assert!(!sysproxy::loopback_listening(entry));
+            let after = sysproxy::read_system_proxy()?;
+            assert!(after.enabled && after.server == original.server);
+            assert_eq!(sysproxy::connection_flags(None)?, original.flags.unwrap());
+            assert!(sysproxy::loopback_listening(upstream));
+            if let Ok(url) = std::env::var("WINGATE_LIVE_CHECK_URL") {
+                let client = reqwest::Client::builder().proxy(reqwest::Proxy::all(format!("http://{}", after.server))?)
+                    .timeout(Duration::from_secs(15)).build()?;
+                client.get(url).send().await?.error_for_status()?;
+            }
+            println!("round {round}: individual rule removed, core exited, listener closed, original network restored");
+            settings.paused_direct_processes.clear();
+        }
+        // A separately enabled computer proxy must survive a list toggle.
+        settings.direct_app_whitelist_enabled = true;
+        settings.bypass_edge = true;
+        state.save_policy_settings(&settings, true).await?;
+        state.start_takeover_locked(Some("external_port".into()), Some(upstream), Some("auto".into()), ExternalMode::SystemProxy).await?;
+        settings.direct_app_whitelist_enabled = false;
+        state.save_policy_settings(&settings, true).await?;
+        assert!(state.mihomo.lock().unwrap().is_alive());
+        state.stop_gateway().await?;
+        assert_eq!(sysproxy::read_system_proxy()?.server, original.server);
+        drop(restore);
+        drop(state);
+        std::fs::remove_dir_all(paths.data_dir)?;
+        Ok(())
     }
 
     #[test]

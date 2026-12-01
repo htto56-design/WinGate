@@ -170,6 +170,37 @@ pub fn clear_system_proxy() -> Result<()> {
     Ok(())
 }
 
+/// A saved upstream may have been closed while WinGate was still running.
+pub fn usable_exit_proxy(mut saved: SystemProxyState, owned_port: u16, listening: impl Fn(u16) -> bool) -> SystemProxyState {
+    if saved.enabled && local_proxy_port(&saved.server).is_some_and(|port| port == owned_port || !listening(port)) {
+        saved.enabled = false;
+        saved.server.clear();
+        saved.flags = Some(1);
+    }
+    saved
+}
+
+pub fn loopback_listening(port: u16) -> bool {
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(350)).is_ok()
+}
+
+pub fn restore_on_stop(saved: Option<SystemProxyState>, owned_port: u16, managed_tun: bool) -> Result<()> {
+    let current = read_system_proxy()?;
+    let using_owned_port = current.enabled && local_proxy_port(&current.server) == Some(owned_port);
+    let original_upstream = saved.as_ref().filter(|p| p.enabled).and_then(|p| local_proxy_port(&p.server));
+    let lost_upstream = current.enabled && original_upstream.is_some_and(|port|
+        local_proxy_port(&current.server) == Some(port) && !loopback_listening(port));
+    if !using_owned_port && !lost_upstream && !(managed_tun && !current.enabled) { return Ok(()); }
+    let direct = SystemProxyState { flags: Some(1), ..Default::default() };
+    let target = usable_exit_proxy(saved.unwrap_or(direct), owned_port, loopback_listening);
+    restore_system_proxy(&target)?;
+    let actual = read_system_proxy()?;
+    anyhow::ensure!(actual.enabled == target.enabled && (!target.enabled || actual.server == target.server),
+        "Windows 尚未恢复原网络，代理核心继续运行，可再次尝试退出");
+    Ok(())
+}
+
 /// 恢复强接管开启前保存的 Windows 系统代理状态（避免强接管关闭后破坏用户原有的外部客户端设置）
 #[cfg(windows)]
 pub fn restore_system_proxy(prev: &SystemProxyState) -> Result<()> {
@@ -236,6 +267,17 @@ pub fn connection_flags(_update: Option<u32>) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn releasing_list_does_not_restore_a_closed_or_self_owned_port() {
+        let saved = SystemProxyState { enabled: true, server: format_local_proxy_server(10808),
+            flags: Some(3), ..Default::default() };
+        assert!(usable_exit_proxy(saved.clone(), 7897, |_| true).enabled);
+        let fallback = usable_exit_proxy(saved.clone(), 7897, |_| false);
+        assert!(!fallback.enabled);
+        assert_eq!(fallback.flags, Some(1));
+        assert!(!usable_exit_proxy(saved, 10808, |_| true).enabled);
+    }
 
     #[test]
     fn test_proxy_server_helpers() {

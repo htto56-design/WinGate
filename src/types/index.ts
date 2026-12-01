@@ -15,6 +15,7 @@ export interface AppSettings {
   bypassQq: boolean;
   bypassEdge: boolean;
   customDirectProcesses: string[];
+  pausedDirectProcesses: string[];
 }
 
 export interface SubscriptionItem {

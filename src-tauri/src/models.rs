@@ -105,6 +105,8 @@ pub struct AppSettings {
     /// 用户额外自定义的本地直连程序文件名列表（如 baidunetdisk.exe）
     #[serde(default)]
     pub custom_direct_processes: Vec<String>,
+    #[serde(default)]
+    pub paused_direct_processes: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -129,6 +131,7 @@ impl Default for AppSettings {
             bypass_qq: true,
             bypass_edge: true,
             custom_direct_processes: Vec::new(),
+            paused_direct_processes: Vec::new(),
         }
     }
 }

@@ -114,6 +114,16 @@ pub struct RawConnectionMetadata {
     pub source_ip: String,
 }
 
+impl RawConnectionItem {
+    pub fn process_name(&self) -> String {
+        let process_rule = self.rule.eq_ignore_ascii_case("ProcessName");
+        let name = [&self.metadata.process, &self.metadata.process_path].into_iter()
+            .find(|v| !v.is_empty()).map(String::as_str)
+            .or_else(|| process_rule.then_some(self.rule_payload.as_str())).unwrap_or("");
+        name.rsplit(['/', '\\']).next().unwrap_or("").to_lowercase()
+    }
+}
+
 /// mihomo 子进程与本地 REST API 控制器
 pub struct MihomoController {
     pub controller_port: u16,
@@ -396,6 +406,21 @@ impl MihomoApiClient {
             return Err(anyhow!("获取实时连接快照失败"));
         }
         Ok(resp.json().await?)
+    }
+
+    pub async fn reconnect_changed_apps(&self, changed: Option<&std::collections::HashSet<String>>) -> Result<()> {
+        use futures_util::{stream, StreamExt, TryStreamExt};
+        let Some(names) = changed else { self.close_all_connections().await; return Ok(()); };
+        if names.is_empty() { return Ok(()); }
+        let connections = self.get_connections().await?.connections.unwrap_or_default();
+        stream::iter(connections.into_iter().filter(|c| names.contains(&c.process_name())))
+            .map(|c| async move {
+                let response = self.http.delete(format!("{}/connections/{}", self.base_url, url_path_encode(&c.id)))
+                    .header("Authorization", self.auth_header()).timeout(Duration::from_secs(2)).send().await?;
+                if response.status() != reqwest::StatusCode::NOT_FOUND { response.error_for_status()?; }
+                Ok::<(), anyhow::Error>(())
+            }).buffer_unordered(8).try_collect::<Vec<_>>().await?;
+        Ok(())
     }
 
     pub async fn close_all_connections(&self) {

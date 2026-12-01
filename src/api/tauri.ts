@@ -104,6 +104,9 @@ export const api = {
   onStateChanged: (cb: (snap: GatewaySnapshot) => void): Promise<UnlistenFn> =>
     listen<GatewaySnapshot>("wingate://state-changed", (e) => cb(e.payload)),
 
+  onExitError: (cb: (message: string) => void) =>
+    listen<string>("wingate://exit-error", e => cb(e.payload)),
+
   onRescueDone: (cb: (report: RescueReport) => void): Promise<UnlistenFn> =>
     listen<RescueReport>("wingate://rescue-done", (e) => cb(e.payload)),
 };

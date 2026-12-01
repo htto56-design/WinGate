@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Check, FolderOpen, Plus, Split, X } from "lucide-react";
+import { FolderOpen, Plus, Split, X } from "lucide-react";
 
 import { open as pickFile } from "@tauri-apps/plugin-dialog";
 import { api, isTauriRuntime } from "../api/tauri";
@@ -125,6 +125,9 @@ export function DirectWhitelistCard() {
   const [saving, setSaving] = useState(false);
   const enabled = settings.directAppWhitelistEnabled;
   const list = settings.customDirectProcesses;
+  const paused = settings.pausedDirectProcesses ?? [];
+  const software = [...new Set([...list, ...paused])].sort();
+  const hasSelection = settings.bypassEdge || settings.bypassWechat || settings.bypassQq || list.length > 0;
   const applyRoutes = async () => {
     if (!isTauriRuntime()) return;
     if (directMode) { setRouteMessage("名单已保存。请先关闭「一键直连」，再启用分流。"); return; }
@@ -144,7 +147,7 @@ export function DirectWhitelistCard() {
     setRouteMessage("");
     try {
       if (!await save(patch, notice)) return false;
-      if (activateRoute && (!running || entryLost)) await applyRoutes();
+      if (activateRoute) await applyRoutes();
       return true;
     } finally { setSaving(false); }
   };
@@ -158,7 +161,7 @@ export function DirectWhitelistCard() {
       if (!running || entryLost) await activate();
       return;
     }
-    const patch = preset ? { [preset.key]: true } : { customDirectProcesses: exists ? list : [...list, name] };
+    const patch = preset ? { [preset.key]: true } : { customDirectProcesses: exists ? list : [...list, name], pausedDirectProcesses: paused.filter(p => p.toLowerCase() !== name.toLowerCase()) };
     if (await persist({ ...patch, directAppWhitelistEnabled: true }, "已保存直连规则：" + name, true)) {
       setInput(""); setMessage(""); setEditing(false);
     } else { setMessage("保存失败，输入已保留。请查看错误提示后重试。"); }
@@ -174,29 +177,47 @@ export function DirectWhitelistCard() {
       <fieldset disabled={busy || saving} className="space-y-3 min-w-0">
         <div className="flex items-center justify-between gap-3">
           <div><h2 className="font-semibold flex items-center gap-2"><Split size={17} />指定软件走本地网络</h2>
-            <p className="text-xs text-ink-secondary mt-1">添加软件后自动接入电脑当前的本机代理，让新连接按名单分流。</p></div>
-          <ToggleSwitch checked={enabled} onChange={(next) => void persist({directAppWhitelistEnabled: next}, next ? "已启用直连名单" : "已暂停直连名单", next)} ariaLabel="启用直连软件规则" />
+            <p className="text-xs text-ink-secondary mt-1">打开某个软件的开关，它的新连接走本地宽带；关闭后恢复原线路。关闭整个名单或最后一个软件会停止名单专用的后台代理。</p></div>
+          <ToggleSwitch checked={enabled} onChange={(next) => void persist({directAppWhitelistEnabled: next}, next ? "已启用直连名单" : "已关闭软件直连", next && hasSelection)} ariaLabel="启用直连软件规则" />
         </div>
-        <div className="grid grid-cols-3 gap-2">
+        <div className="divide-y divide-hairline">
           {presets.map(({ name, key }) => {
             const checked = enabled && settings[key];
-            return <button type="button" key={key} aria-pressed={checked} onClick={() => void persist({ directAppWhitelistEnabled: true, [key]: !checked }, name + (checked ? " 已移出直连名单" : " 已加入直连名单"), !checked)}
-              className={"rounded-control border px-2 py-2 text-xs flex items-center justify-center gap-1 " + (checked ? "border-accent bg-[var(--accent-soft)] text-ink" : "border-hairline text-ink-secondary")}>
-              {checked && <Check size={13} />}{name}</button>;
+            return <div key={key} className="flex items-center gap-2 py-1.5 text-xs">
+              <span className="flex-1 font-medium">{name}</span>
+              <span className="text-ink-secondary">{checked ? "本地直连" : "原线路"}</span>
+              <ToggleSwitch checked={checked} ariaLabel={name + " 本地直连"} onChange={next => void persist(
+                { directAppWhitelistEnabled: true, [key]: next }, name + (next ? " 已开启本地直连" : " 已恢复原线路"), next
+              )}/>
+            </div>;
           })}
         </div>
-        <div className="flex flex-wrap gap-2">{list.map(p => <button key={p} type="button" aria-label={"移除 " + p}
-          onClick={() => void persist({ customDirectProcesses: list.filter(v => v !== p) }, "已移除 " + p)}
-          className="inline-flex items-center gap-1 text-xs border border-hairline px-2 py-1 rounded-control">{p}<X size={12}/></button>)}
+        {software.map(name => {
+          const active = list.includes(name);
+          const selected = enabled && active;
+          return <div key={name} className="flex items-center gap-2 text-xs">
+            <span className="flex-1 break-all">{name}</span>
+            <span className="text-ink-secondary">{selected ? "本地直连" : "原线路"}</span>
+            <ToggleSwitch checked={selected} ariaLabel={name + " 本地直连"} onChange={next => void persist({
+              directAppWhitelistEnabled: true,
+              customDirectProcesses: next ? [...new Set([...list, name])] : list.filter(p => p !== name),
+              pausedDirectProcesses: next ? paused.filter(p => p !== name) : [...new Set([...paused, name])],
+            }, name + (next ? " 已开启本地直连" : " 已恢复原线路"), next)} />
+            <button type="button" aria-label={"移除 " + name} onClick={() => void persist({
+              customDirectProcesses: list.filter(p => p !== name), pausedDirectProcesses: paused.filter(p => p !== name),
+            }, "已移除 " + name)}><X size={13}/></button>
+          </div>;
+        })}
+        <div className="flex flex-wrap gap-2">
           <button type="button" className="text-accent inline-flex items-center gap-1 text-xs py-1" onClick={() => {setEditing(!editing);setMessage("");}}><Plus size={13}/>{editing ? "收起" : "添加其他软件"}</button>
         </div>
         {editing && <div className="space-y-2"><form className="flex flex-wrap items-center gap-2" onSubmit={e => {e.preventDefault();void add(input);}}>
           <input autoFocus aria-label="程序名称或 EXE 路径" value={input} onChange={e => {setInput(e.target.value);setMessage("");}} placeholder="程序名称或完整 EXE 路径" className="min-w-0 flex-1 border border-hairline rounded-control bg-canvas px-2 py-1.5 text-xs"/>
           {isTauriRuntime() && <button type="button" onClick={() => void choose()} className="inline-flex items-center gap-1 text-xs text-accent"><FolderOpen size={14}/>选择 EXE</button>}
           <button type="submit" className="bg-accent text-white px-3 py-1.5 rounded-control text-xs">添加</button>
-        </form><RunningAppSuggestions customList={list} onPick={n => void add(n)} />
+        </form><RunningAppSuggestions customList={software} onPick={n => void add(n)} />
           {message && <p role="status" className="text-xs text-ink-secondary">{message}</p>}</div>}
-        {enabled && <>
+        {enabled && hasSelection && <>
           {(!running || entryLost) && <div className="rounded-control bg-sidebar p-2.5 space-y-2">
             <p className="text-xs">{entryLost ? "Windows 代理入口已改变，部分连接可能绕过名单。" : "直连名单已保存，WinGate 尚未接入当前代理。"}</p>
             <button type="button" disabled={directMode} onClick={() => void activate()} className="rounded-control bg-accent px-3 py-1.5 text-xs text-white disabled:opacity-50">
@@ -209,11 +230,15 @@ export function DirectWhitelistCard() {
             ...(settings.bypassQq ? [{ name: "QQ", files: ["qq.exe","qqnt.exe","qqsclauncher.exe","qqprotect.exe","tim.exe","qqurlmgr.exe"] }] : []),
             ...list.map(name => ({name, files:[name]})),
           ]}/>
-          {settings.bypassEdge && isTauriRuntime() && <div className="text-xs space-y-1">
+        </>}
+        {isTauriRuntime() && <div className="text-xs space-y-1">
             <button type="button" className="text-accent underline" onClick={() => void api.openEdgeIpCheck().catch(e => setRouteMessage(String(e)))}>用我正在使用的 Edge 查 IP</button>
             <p className="text-ink-secondary">在 IPPure 查看「My IP」和位置。WinGate 留在托盘时持续分流，彻底退出会恢复原代理。</p>
           </div>}
-        </>}
+        {(!enabled || !hasSelection) && <p className="text-xs text-ink-secondary">
+          {enabled ? "当前没有软件开启本地直连。" : "软件直连已关闭，已保留你的名单。"}
+          {running ? "电脑代理仍在单独运行。" : "软件使用原来的网络线路。"}
+        </p>}
         {routeMessage && <p role="status" className="text-xs text-ink-secondary">{routeMessage}</p>}
       </fieldset>
     </section>
