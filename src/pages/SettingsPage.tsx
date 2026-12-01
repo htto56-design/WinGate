@@ -1,4 +1,6 @@
-import { LogOut, ShieldCheck } from "lucide-react";
+import { useState } from "react";
+import { Download, LogOut, ShieldCheck } from "lucide-react";
+import { api, isTauriRuntime } from "../api/tauri";
 import { ToggleSwitch } from "../components/ToggleSwitch";
 import type { ThemeMode } from "../types";
 import { useAppStore } from "../stores/useAppStore";
@@ -14,6 +16,19 @@ export function SettingsPage() {
   const settings = useAppStore((s) => s.settings);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const quitAllProcesses = useAppStore((s) => s.quitAllProcesses);
+  const pushToast = useAppStore((s) => s.pushToast);
+  const [exporting, setExporting] = useState(false);
+  const exportLog = async () => {
+    setExporting(true);
+    try {
+      const path = await api.exportDiagnosticLog();
+      if (path) pushToast("success", "日志已保存到 " + path);
+    } catch (error) {
+      pushToast("error", "导出失败：" + String(error));
+    } finally {
+      setExporting(false);
+    }
+  };
   return (
       <section className="space-y-2.5">
         <div className="hig-card p-4 flex items-start gap-3">
@@ -112,6 +127,16 @@ export function SettingsPage() {
             </div>
           </div>
 
+          <div className="px-5 py-4 flex items-center justify-between gap-4 flex-wrap">
+            <div>
+              <h3 className="text-[14px] font-medium text-ink">诊断日志</h3>
+              <p className="text-[12px] text-ink-secondary mt-0.5">保存近期运行记录，用来排查断网和代理切换问题。日志可能包含 IP、网卡名称和本机路径。</p>
+            </div>
+            <button type="button" onClick={() => void exportLog()} disabled={exporting || !isTauriRuntime()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-control border border-hairline text-[13px] font-medium disabled:opacity-50">
+              <Download size={15} />{exporting ? "正在导出…" : "导出诊断日志"}
+            </button>
+          </div>
           <div className="px-5 py-4 flex items-center justify-between gap-4 flex-wrap">
             <div>
               <div className="text-[14px] font-medium text-ink">

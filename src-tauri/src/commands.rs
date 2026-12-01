@@ -19,6 +19,22 @@ fn map_err(err: anyhow::Error) -> String {
     err.to_string()
 }
 
+#[tauri::command]
+pub async fn export_diagnostic_log(window: tauri::WebviewWindow, state: State<'_, Arc<AppState>>) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let dir = state.paths.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let selected = window.dialog().file().set_parent(&window)
+            .set_title("导出诊断日志")
+            .set_file_name(format!("WinGate-诊断日志-{}.txt", Local::now().format("%Y%m%d-%H%M%S")))
+            .add_filter("文本文件", &["txt"]).blocking_save_file();
+        let Some(selected) = selected else { return Ok(None); };
+        let dest = selected.into_path().map_err(|e| e.to_string())?;
+        crate::storage::logs::export(&dir, &dest).map_err(|e| format!("{e:#}"))?;
+        Ok(Some(dest.display().to_string()))
+    }).await.map_err(|e| e.to_string())?
+}
+
 /// 启动/恢复主窗口时一次性拉取全部应用状态（放到阻塞线程池，避免卡住主窗口）
 #[tauri::command]
 pub async fn app_bootstrap(state: State<'_, Arc<AppState>>) -> Result<BootstrapPayload, String> {
@@ -60,6 +76,11 @@ pub async fn direct_toggle(
     app: AppHandle, state: State<'_, Arc<AppState>>, enabled: bool, restore_previous: bool,
 ) -> Result<BootstrapPayload, String> {
     let result = state.toggle_direct(enabled, restore_previous).await;
+    let action = if enabled { "开启一键直连" } else { "关闭一键直连" };
+    match &result {
+        Ok(()) => state.append_log(&format!("{action}成功")),
+        Err(e) => state.append_log(&format!("{action}失败：{e}")),
+    }
     refresh_tray_menu(&app, &state);
     result.map_err(|err| format!("{err:#}"))?;
     state.bootstrap_payload().map_err(map_err)
@@ -556,7 +577,8 @@ pub fn open_edge_ip_check() -> Result<(), String> {
 
 #[tauri::command]
 pub async fn apply_app_routes(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<BootstrapPayload, String> {
-    state.apply_app_routes().await.map_err(map_err)?;
+    state.apply_app_routes().await.inspect_err(|e| state.append_log(&format!("应用软件直连名单失败：{e}"))).map_err(map_err)?;
+    state.append_log("已应用软件直连名单");
     refresh_tray_menu(&app, &state);
     state.bootstrap_payload().map_err(map_err)
 }

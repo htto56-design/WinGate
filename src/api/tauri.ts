@@ -26,6 +26,7 @@ export function isTauriRuntime(): boolean {
 
 export const api = {
   bootstrap: () => invoke<BootstrapPayload>("app_bootstrap"),
+  exportDiagnosticLog: () => invoke<string | null>("export_diagnostic_log"),
 
   quitAll: () => invoke<void>("app_quit_all"),
 

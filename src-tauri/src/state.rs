@@ -17,6 +17,7 @@ use crate::models::{
     ProxyOverview, RescueReport, RescueStepResult, SpeedSample, TelemetrySnapshot,
 };
 use crate::storage::db::Database;
+use crate::storage::logs::write_log_line;
 use crate::windows::geo::{DnsCacheIndex, OfflineGeoReader};
 use crate::windows::netmon::LocalNetMonitor;
 use crate::windows::{autostart, rescue, sysproxy};
@@ -175,21 +176,6 @@ pub struct AppState {
     pub op_lock: tokio::sync::Mutex<()>,
 }
 
-/// 向 data/wingate.log 追加一行带时间戳的运行日志（Release 模式无控制台，靠它排查问题）
-pub fn write_log_line(data_dir: &std::path::Path, msg: &str) {
-    use std::io::Write;
-    let path = data_dir.join("wingate.log");
-    // 超过 512KB 自动清空，防止日志无限变大
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() > 512 * 1024 {
-            let _ = std::fs::write(&path, "");
-        }
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "[{}] {}", Local::now().format("%Y-%m-%d %H:%M:%S%.3f"), msg);
-    }
-}
-
 impl AppState {
     pub fn append_log(&self, msg: &str) {
         write_log_line(&self.paths.data_dir, msg);
@@ -211,8 +197,6 @@ impl AppState {
     fn initialize_at(paths: AppPaths) -> Result<Self> {
         ensure_geo_files(&paths.resources_dir, &paths.runtime_dir)?;
 
-        // 每次启动重置运行日志，保持文件极小
-        let _ = std::fs::write(paths.data_dir.join("wingate.log"), "");
         let db = Database::open(&paths.data_dir.join("wingate.db"))?;
         let is_admin = autostart::is_process_elevated();
         write_log_line(
@@ -753,11 +737,15 @@ impl AppState {
             self.apply_runtime_policy_change(changed.as_ref()).await
         };
         if let Err(err) = result {
+            self.append_log(&format!("切换分流设置失败：{err}"));
             *self.settings.lock().unwrap() = previous.clone();
             self.db.save_settings(&previous).context("写回原设置失败")?;
             self.apply_runtime_policy_change(changed.as_ref()).await.context("恢复原分流规则失败")?;
             return Err(err);
         }
+        self.append_log(&format!("分流设置已更新：Edge 直连规则={}，生效名单中的程序数={}，WinGate 代理运行={}",
+            settings.direct_app_whitelist_enabled && settings.bypass_edge,
+            settings.active_direct_apps().len(), *self.enabled.lock().unwrap()));
         Ok(())
     }
 

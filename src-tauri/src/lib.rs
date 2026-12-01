@@ -289,6 +289,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::app_bootstrap,
+            commands::export_diagnostic_log,
             commands::app_quit_all,
             commands::gateway_toggle,
             commands::direct_toggle,
