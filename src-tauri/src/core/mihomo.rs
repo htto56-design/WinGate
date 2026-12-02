@@ -116,7 +116,8 @@ pub struct RawConnectionMetadata {
 
 impl RawConnectionItem {
     pub fn process_name(&self) -> String {
-        let process_rule = self.rule.eq_ignore_ascii_case("ProcessName");
+        let process_rule = self.rule.eq_ignore_ascii_case("ProcessName")
+            || self.rule.eq_ignore_ascii_case("ProcessPath");
         let name = [&self.metadata.process, &self.metadata.process_path].into_iter()
             .find(|v| !v.is_empty()).map(String::as_str)
             .or_else(|| process_rule.then_some(self.rule_payload.as_str())).unwrap_or("");
@@ -502,6 +503,7 @@ proxies:
             physical_interface: None,
             dns_port: 1053,
             direct_whitelist_processes: vec![],
+            direct_whitelist_path_rules: vec![],
             bypass_wechat_dns: false,
             bypass_qq_dns: false,
         };

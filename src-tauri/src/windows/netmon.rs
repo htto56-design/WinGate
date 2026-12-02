@@ -6,7 +6,7 @@ use std::time::Instant;
 use crate::core::telemetry::friendly_service_name;
 use crate::models::{
     ChannelSummary, DetectedProxyPort, LiveFlowItem, NetworkAdapterStat, OpenPortInfo,
-    ProcessTrafficStat,
+    ProcessTrafficStat, RouteAppSummary,
 };
 use crate::windows::geo::{DnsCacheIndex, OfflineGeoReader};
 
@@ -19,9 +19,32 @@ pub struct ChannelContext {
     pub external_proxy_port: Option<u16>,
     /// 当本机存在外部软件虚拟接管网卡（如 singbox_tun）时记录其名称，用于准确归因
     pub external_tun_adapter: Option<String>,
+    /// 外部虚拟接管网卡当前分配的 IPv4 地址集合（如 172.18.0.1），用于精准区分经外部 TUN 与经物理网卡的连接
+    pub external_tun_ips: Vec<Ipv4Addr>,
     pub external_exit_location: String,
     pub domestic_exit_location: String,
     pub active_adapter_name: String,
+    /// 当前生效的直连白名单程序名（小写）
+    pub direct_apps: HashSet<String>,
+    /// 当前生效的直连目录前缀（小写，反斜杠规范化）
+    pub direct_path_prefixes: Vec<String>,
+    /// mihomo 实时连接表中已确认走「本地宽带 / DIRECT」的程序名（小写）
+    pub wingate_direct_exes_live: HashSet<String>,
+}
+
+impl ChannelContext {
+    pub fn is_routed_direct_by_wingate(&self, lower_exe: &str, exe_path: &str) -> bool {
+        if self.wingate_direct_exes_live.contains(lower_exe) || self.direct_apps.contains(lower_exe)
+        {
+            return true;
+        }
+        let lp = exe_path.trim().to_lowercase().replace('/', "\\");
+        !lp.is_empty()
+            && self
+                .direct_path_prefixes
+                .iter()
+                .any(|prefix| lp == *prefix || lp.starts_with(&format!("{}\\", prefix)))
+    }
 }
 
 /// 单次本机全流量、精细流向归因与开放端口采样快照
@@ -29,6 +52,9 @@ pub struct ChannelContext {
 pub struct LocalTrafficSample {
     pub total_down_bps: u64,
     pub total_up_bps: u64,
+    /// 外部虚拟网卡（如 singbox_tun）本周期实时下载/上传速率，用于精确剥离代理与本地直连流量
+    pub ext_tun_down_bps: u64,
+    pub ext_tun_up_bps: u64,
     /// 本次采样周期内新增的真实下载/上传总字节数（用于精确累加今日历史流量）
     pub delta_down_bytes: u64,
     pub delta_up_bytes: u64,
@@ -39,6 +65,8 @@ pub struct LocalTrafficSample {
     pub channels: Vec<ChannelSummary>,
     pub live_flows: Vec<LiveFlowItem>,
     pub open_ports: Vec<OpenPortInfo>,
+    pub proxy_apps: Vec<RouteAppSummary>,
+    pub direct_apps: Vec<RouteAppSummary>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -52,7 +80,10 @@ struct TcpConnKey {
 /// Windows 本机全流量、应用/服务/出口精细归因与开放端口监控器（纯 Win32 IP Helper API，零驱动零侵入）
 pub struct LocalNetMonitor {
     pub external_app_connections: HashMap<String, usize>,
+    /// 记录确实经由外部虚拟接管网卡（如 singbox_tun 172.18.0.1）发出的应用连接数
+    pub external_tun_app_connections: HashMap<String, usize>,
     prev_if_octets: HashMap<u64, (u64, u64)>,
+    prev_tun_octets: HashMap<u64, (u64, u64)>,
     prev_tcp_bytes: HashMap<TcpConnKey, (u64, u64)>,
     enabled_estats: HashSet<TcpConnKey>,
     failed_estats: HashSet<TcpConnKey>,
@@ -67,7 +98,9 @@ impl LocalNetMonitor {
     pub fn new() -> Self {
         Self {
             prev_if_octets: HashMap::new(),
+            prev_tun_octets: HashMap::new(),
             external_app_connections: HashMap::new(),
+            external_tun_app_connections: HashMap::new(),
             prev_tcp_bytes: HashMap::new(),
             enabled_estats: HashSet::new(),
             failed_estats: HashSet::new(),
@@ -89,13 +122,23 @@ impl LocalNetMonitor {
             .unwrap_or(1.0);
         self.last_sample_at = Some(now);
 
-        let (total_down_bps, total_up_bps, delta_down_bytes, delta_up_bytes, active_adapter_name, adapters) =
-            self.sample_adapters(elapsed_secs);
+        let (
+            total_down_bps,
+            total_up_bps,
+            delta_down_bytes,
+            delta_up_bytes,
+            ext_tun_down_bps,
+            ext_tun_up_bps,
+            active_adapter_name,
+            adapters,
+        ) = self.sample_adapters(elapsed_secs);
         self.initialized = true;
 
         LocalTrafficSample {
             total_down_bps,
             total_up_bps,
+            ext_tun_down_bps,
+            ext_tun_up_bps,
             delta_down_bytes,
             delta_up_bytes,
             active_adapter_name,
@@ -123,19 +166,29 @@ impl LocalNetMonitor {
             .unwrap_or(1.0);
         self.last_sample_at = Some(now);
 
-        let (total_down_bps, total_up_bps, delta_down_bytes, delta_up_bytes, active_adapter_name, adapters) =
-            self.sample_adapters(elapsed_secs);
+        let (
+            total_down_bps,
+            total_up_bps,
+            delta_down_bytes,
+            delta_up_bytes,
+            ext_tun_down_bps,
+            ext_tun_up_bps,
+            active_adapter_name,
+            adapters,
+        ) = self.sample_adapters(elapsed_secs);
         let mut effective_ctx = ctx.clone();
         if effective_ctx.active_adapter_name.is_empty() {
             effective_ctx.active_adapter_name = active_adapter_name.clone();
         }
-        let (active_connections, processes, channels, live_flows, open_ports) =
+        let (active_connections, processes, channels, live_flows, open_ports, proxy_apps, direct_apps) =
             self.sample_connections_and_ports(&effective_ctx, geo, dns_cache, elapsed_secs);
         self.initialized = true;
 
         LocalTrafficSample {
             total_down_bps,
             total_up_bps,
+            ext_tun_down_bps,
+            ext_tun_up_bps,
             delta_down_bytes,
             delta_up_bytes,
             active_adapter_name,
@@ -145,6 +198,8 @@ impl LocalNetMonitor {
             channels,
             live_flows,
             open_ports,
+            proxy_apps,
+            direct_apps,
         }
     }
 
@@ -257,7 +312,7 @@ impl LocalNetMonitor {
         let ctx = ChannelContext::default();
         let geo = OfflineGeoReader::load_from_paths(&[]);
         let dns = DnsCacheIndex::new();
-        let (_, _, _, _, ports) = mon.sample_connections_and_ports(&ctx, &geo, &dns, 1.0);
+        let (_, _, _, _, ports, _, _) = mon.sample_connections_and_ports(&ctx, &geo, &dns, 1.0);
         ports
     }
 
@@ -334,19 +389,27 @@ impl LocalNetMonitor {
     /// 检测是否存在其他软件正在运行的虚拟接管网卡（例如 singbox_tun / Meta / Clash / WireGuard），避免双网卡抢占默认路由
     #[cfg(windows)]
     pub fn detect_conflict_tun_adapter() -> Option<String> {
+        Self::detect_conflict_tun_ipv4s().0
+    }
+
+    /// 检测外部虚拟接管网卡名称及它当前绑定的 IPv4 地址集合（用于精确判定连接究竟走外部 TUN 还是物理宽带）
+    #[cfg(windows)]
+    pub fn detect_conflict_tun_ipv4s() -> (Option<String>, Vec<Ipv4Addr>) {
         use std::ptr;
         use windows_sys::Win32::NetworkManagement::IpHelper::{
-            FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
+            FreeMibTable, GetIfTable2, GetUnicastIpAddressTable, MIB_IF_ROW2, MIB_IF_TABLE2,
         };
         use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+        use windows_sys::Win32::Networking::WinSock::AF_INET;
 
         let mut table_ptr: *mut MIB_IF_TABLE2 = ptr::null_mut();
         let status = unsafe { GetIfTable2(&mut table_ptr) };
         if status != 0 || table_ptr.is_null() {
-            return None;
+            return (None, Vec::new());
         }
 
-        let mut found = None;
+        let mut found_name = None;
+        let mut tun_luids: Vec<u64> = Vec::new();
         unsafe {
             let count = (*table_ptr).NumEntries as usize;
             let first_row = (*table_ptr).Table.as_ptr();
@@ -369,13 +432,39 @@ impl LocalNetMonitor {
                     || lower.contains("nekoray")
                     || lower.contains("v2rayn")
                 {
-                    found = Some(if alias.is_empty() { desc } else { alias });
-                    break;
+                    if found_name.is_none() {
+                        found_name = Some(if alias.is_empty() { desc } else { alias });
+                    }
+                    tun_luids.push(row.InterfaceLuid.Value);
                 }
             }
             FreeMibTable(table_ptr as *const _);
         }
-        found
+
+        let mut ips = Vec::new();
+        if !tun_luids.is_empty() {
+            let mut ip_table = ptr::null_mut();
+            if unsafe { GetUnicastIpAddressTable(AF_INET, &mut ip_table) } == 0 && !ip_table.is_null() {
+                unsafe {
+                    let rows = std::slice::from_raw_parts(
+                        (*ip_table).Table.as_ptr(),
+                        (*ip_table).NumEntries as usize,
+                    );
+                    for row in rows {
+                        if tun_luids.contains(&row.InterfaceLuid.Value) {
+                            let ip = Ipv4Addr::from(
+                                row.Address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes(),
+                            );
+                            if !ip.is_unspecified() && !ip.is_loopback() && !ips.contains(&ip) {
+                                ips.push(ip);
+                            }
+                        }
+                    }
+                    FreeMibTable(ip_table.cast());
+                }
+            }
+        }
+        (found_name, ips)
     }
 
     #[cfg(not(windows))]
@@ -383,11 +472,16 @@ impl LocalNetMonitor {
         None
     }
 
+    #[cfg(not(windows))]
+    pub fn detect_conflict_tun_ipv4s() -> (Option<String>, Vec<Ipv4Addr>) {
+        (None, Vec::new())
+    }
+
     /// 获取当前主物理上网网卡名称（用于绑定 DIRECT 出站，严防接管外部代理端口时发生路由死循环）
     #[cfg(windows)]
     pub fn detect_primary_physical_adapter() -> String {
         let mut mon = Self::new();
-        let (_, _, _, _, name, _) = mon.sample_adapters(1.0);
+        let (_, _, _, _, _, _, name, _) = mon.sample_adapters(1.0);
         name
     }
 
@@ -403,7 +497,7 @@ impl LocalNetMonitor {
         };
         use windows_sys::Win32::Networking::WinSock::{AF_INET, IpDadStatePreferred};
         let mut monitor = Self::new();
-        let (_, _, _, _, _, adapters) = monitor.sample_adapters(1.0);
+        let (_, _, _, _, _, _, _, adapters) = monitor.sample_adapters(1.0);
         let adapter = adapters.iter().find(|adapter| {
             let kind = match adapter.adapter_type.as_str() { "wifi" => 71, "ethernet" => 6, _ => return false };
             is_physical_network_adapter(kind, &adapter.name, &adapter.description)
@@ -485,7 +579,7 @@ impl LocalNetMonitor {
     fn sample_adapters(
         &mut self,
         elapsed_secs: f64,
-    ) -> (u64, u64, u64, u64, String, Vec<NetworkAdapterStat>) {
+    ) -> (u64, u64, u64, u64, u64, u64, String, Vec<NetworkAdapterStat>) {
         use std::ptr;
         use windows_sys::Win32::NetworkManagement::IpHelper::{
             FreeMibTable, GetIfTable2, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, MIB_IF_ROW2,
@@ -496,7 +590,7 @@ impl LocalNetMonitor {
         let mut table_ptr: *mut MIB_IF_TABLE2 = ptr::null_mut();
         let status = unsafe { GetIfTable2(&mut table_ptr) };
         if status != 0 || table_ptr.is_null() {
-            return (0, 0, 0, 0, String::new(), Vec::new());
+            return (0, 0, 0, 0, 0, 0, String::new(), Vec::new());
         }
 
         let mut raw_rows: Vec<(u64, String, String, u32, u64, u64, u64, bool)> = Vec::new();
@@ -533,11 +627,36 @@ impl LocalNetMonitor {
         let mut total_up_bps: u64 = 0;
         let mut total_delta_down: u64 = 0;
         let mut total_delta_up: u64 = 0;
+        let mut ext_tun_down_bps: u64 = 0;
+        let mut ext_tun_up_bps: u64 = 0;
         let mut active_luids = HashSet::new();
+        let mut active_tun_luids = HashSet::new();
 
         for (luid, alias, desc, if_type, speed_mbps, in_octets, out_octets, is_physical) in
             raw_rows
         {
+            if is_conflict_tun_adapter_row(&alias, &desc) {
+                active_tun_luids.insert(luid);
+                let (t_in, t_out) =
+                    if let Some(&(prev_in, prev_out)) = self.prev_tun_octets.get(&luid) {
+                        if self.initialized {
+                            (
+                                in_octets.saturating_sub(prev_in),
+                                out_octets.saturating_sub(prev_out),
+                            )
+                        } else {
+                            (0, 0)
+                        }
+                    } else {
+                        (0, 0)
+                    };
+                self.prev_tun_octets.insert(luid, (in_octets, out_octets));
+                ext_tun_down_bps =
+                    ext_tun_down_bps.saturating_add(((t_in as f64) / elapsed_secs).round() as u64);
+                ext_tun_up_bps =
+                    ext_tun_up_bps.saturating_add(((t_out as f64) / elapsed_secs).round() as u64);
+                continue;
+            }
             if has_physical && !is_physical {
                 continue;
             }
@@ -596,6 +715,7 @@ impl LocalNetMonitor {
         }
 
         self.prev_if_octets.retain(|k, _| active_luids.contains(k));
+        self.prev_tun_octets.retain(|k, _| active_tun_luids.contains(k));
 
         adapters.sort_by(|a, b| {
             (b.down_bps + b.up_bps)
@@ -617,6 +737,8 @@ impl LocalNetMonitor {
             total_up_bps,
             total_delta_down,
             total_delta_up,
+            ext_tun_down_bps,
+            ext_tun_up_bps,
             active_name,
             adapters,
         )
@@ -635,6 +757,8 @@ impl LocalNetMonitor {
         Vec<ChannelSummary>,
         Vec<LiveFlowItem>,
         Vec<OpenPortInfo>,
+        Vec<RouteAppSummary>,
+        Vec<RouteAppSummary>,
     ) {
         use std::mem::size_of;
         use std::ptr;
@@ -675,6 +799,8 @@ impl LocalNetMonitor {
 
         let mut by_name: HashMap<String, ProcAgg> = HashMap::new();
         let mut by_channel: HashMap<String, ChanAgg> = HashMap::new();
+        let mut proxy_app_map: HashMap<String, RouteAppSummary> = HashMap::new();
+        let mut direct_app_map: HashMap<String, RouteAppSummary> = HashMap::new();
         let mut live_flows: Vec<LiveFlowItem> = Vec::new();
         let mut active_tcp_keys: HashSet<TcpConnKey> = HashSet::new();
         let mut active_pids: HashSet<u32> = HashSet::new();
@@ -750,8 +876,10 @@ impl LocalNetMonitor {
         // 每轮最多对 32 条新连接开启 EStats，避免上百条并发连接首次建表时拖慢系统
         let mut new_estats_budget: usize = 32;
         self.external_app_connections.clear();
+        self.external_tun_app_connections.clear();
         for row in tcp_estab_rows {
             let pid = row.dwOwningPid;
+            let local_ip = Ipv4Addr::from(u32::from_be(row.dwLocalAddr));
             let local_port = u16::from_be(row.dwLocalPort as u16);
             let remote_ip = Ipv4Addr::from(u32::from_be(row.dwRemoteAddr));
             let remote_port = u16::from_be(row.dwRemotePort as u16);
@@ -760,6 +888,8 @@ impl LocalNetMonitor {
             let (channel_id, channel_label, exit_label, channel_detail, matched_rule, include) =
                 classify_connection_channel(
                     &exe_name,
+                    &exe_path,
+                    local_ip,
                     remote_ip,
                     remote_port,
                     ctx,
@@ -767,7 +897,11 @@ impl LocalNetMonitor {
                 );
 
             if channel_id == "external_proxy" {
-                *self.external_app_connections.entry(exe_name.to_lowercase()).or_default() += 1;
+                let key_name = exe_name.to_lowercase();
+                *self.external_app_connections.entry(key_name.clone()).or_default() += 1;
+                if ctx.external_tun_ips.contains(&local_ip) {
+                    *self.external_tun_app_connections.entry(key_name).or_default() += 1;
+                }
             }
             if !include {
                 continue;
@@ -937,7 +1071,41 @@ impl LocalNetMonitor {
             chan_entry.down_bps = chan_entry.down_bps.saturating_add(down_delta);
             chan_entry.up_bps = chan_entry.up_bps.saturating_add(up_delta);
             chan_entry.connections += 1;
-            chan_entry.procs.insert(map_key);
+            chan_entry.procs.insert(map_key.clone());
+
+            // 汇总到首页「走代理 vs 走本地直连」软件对照榜（过滤掉代理引擎自身中转套接字，只展示真实软件）
+            if !is_proxy_relay_daemon(&map_key) {
+                if channel_id == "wingate_proxy" || channel_id == "external_proxy" {
+                    let item = proxy_app_map.entry(map_key).or_insert_with(|| RouteAppSummary {
+                        name: exe_name.clone(),
+                        display_name: friendly_process_name(&exe_name),
+                        down_bps: 0,
+                        up_bps: 0,
+                        connections: 0,
+                        via_label: channel_label.clone(),
+                    });
+                    item.down_bps = item.down_bps.saturating_add(down_delta);
+                    item.up_bps = item.up_bps.saturating_add(up_delta);
+                    item.connections += 1;
+                } else if channel_id == "direct_nic" {
+                    let nic_label = if ctx.active_adapter_name.is_empty() {
+                        "本地宽带".into()
+                    } else {
+                        format!("本地宽带 {}", ctx.active_adapter_name)
+                    };
+                    let item = direct_app_map.entry(map_key).or_insert_with(|| RouteAppSummary {
+                        name: exe_name.clone(),
+                        display_name: friendly_process_name(&exe_name),
+                        down_bps: 0,
+                        up_bps: 0,
+                        connections: 0,
+                        via_label: nic_label,
+                    });
+                    item.down_bps = item.down_bps.saturating_add(down_delta);
+                    item.up_bps = item.up_bps.saturating_add(up_delta);
+                    item.connections += 1;
+                }
+            }
 
             live_flows.push(LiveFlowItem {
                 id: format!("tcp-{}-{}-{}", pid, local_port, target_str),
@@ -1166,7 +1334,29 @@ impl LocalNetMonitor {
         });
         open_ports.truncate(80);
 
-        (total_estab_conns, processes, channels, live_flows, open_ports)
+        let sort_route_apps = |map: HashMap<String, RouteAppSummary>| -> Vec<RouteAppSummary> {
+            let mut list: Vec<RouteAppSummary> = map.into_values().collect();
+            list.sort_by(|a, b| {
+                (b.down_bps + b.up_bps)
+                    .cmp(&(a.down_bps + a.up_bps))
+                    .then_with(|| b.connections.cmp(&a.connections))
+                    .then_with(|| a.display_name.cmp(&b.display_name))
+            });
+            list.truncate(24);
+            list
+        };
+        let proxy_apps = sort_route_apps(proxy_app_map);
+        let direct_apps = sort_route_apps(direct_app_map);
+
+        (
+            total_estab_conns,
+            processes,
+            channels,
+            live_flows,
+            open_ports,
+            proxy_apps,
+            direct_apps,
+        )
     }
 
     #[cfg(windows)]
@@ -1257,6 +1447,8 @@ fn snapshot_process_names() -> HashMap<u32, String> {
 /// 精细归因单条连接：返回 (channel_id, 通道简名, 精确出口描述, 通道说明, 路由来源, 是否计入展示)
 pub fn classify_connection_channel(
     exe_name: &str,
+    exe_path: &str,
+    local_ip: Ipv4Addr,
     remote_ip: Ipv4Addr,
     remote_port: u16,
     ctx: &ChannelContext,
@@ -1264,20 +1456,35 @@ pub fn classify_connection_channel(
 ) -> (&'static str, String, String, String, String, bool) {
     let lower_exe = exe_name.to_lowercase();
 
-    // 1. 回环连接：精准识别接入 WinGate 或接入其他本地代理端口（如 v2rayN / Xray 的 10808）的流量
+    // 1. 回环连接：精准区分经 WinGate 走本地宽带直连 vs 经 WinGate 走代理线路 vs 接入第三方代理端口
     if remote_ip.is_loopback() {
         if ctx.wingate_enabled && remote_port == ctx.wingate_port {
+            if ctx.is_routed_direct_by_wingate(&lower_exe, exe_path) {
+                let nic = if ctx.active_adapter_name.is_empty() {
+                    "物理网卡".to_string()
+                } else {
+                    ctx.active_adapter_name.clone()
+                };
+                return (
+                    "direct_nic",
+                    "本机宽带直连".into(),
+                    format!("经 WinGate 分流 → 本地宽带 {}", nic),
+                    format!("命中直连名单，强制从本机网卡「{}」直出不走代理", nic),
+                    "直连名单（绕过代理）".into(),
+                    true,
+                );
+            }
             let node = if ctx.wingate_node_name.is_empty() {
-                "智能分流".to_string()
+                "代理线路".to_string()
             } else {
                 ctx.wingate_node_name.clone()
             };
             return (
                 "wingate_proxy",
-                format!("WinGate 加速（{}）", node),
+                format!("代理线路（{}）", node),
                 format!("WinGate → {}", node),
-                format!("经本机 WinGate 端口 {} 统一分流", ctx.wingate_port),
-                "WinGate 本地代理接入".into(),
+                format!("经本机 WinGate 端口 {} 转发代理节点", ctx.wingate_port),
+                "WinGate 代理转发".into(),
                 true,
             );
         }
@@ -1364,8 +1571,27 @@ pub fn classify_connection_channel(
         );
     }
 
-    // 4.5 若本机存在其他软件开启的虚拟接管网卡（如 singbox_tun），且非 WinGate 接管，则公网连接实际经该虚拟网卡分流
-    if !ctx.wingate_enabled {
+    // 4.5 精确比对源 IPv4 是否绑在外部虚拟接管网卡（如 singbox_tun -> 172.18.0.1）：
+    // 只要连接从外部 TUN 网卡发出，即便 WinGate 代理正在运行也会被外部 TUN 截获；反之若从物理网卡发出则确认为直连。
+    if ctx.external_tun_ips.contains(&local_ip) {
+        let tun = ctx.external_tun_adapter.as_deref().unwrap_or("外部接管网卡");
+        let exit = if ctx.external_exit_location.is_empty() {
+            format!("经外部接管网卡 ({})", tun)
+        } else {
+            format!("经 {} → {}", tun, ctx.external_exit_location)
+        };
+        return (
+            "external_proxy",
+            format!("外部虚拟网卡 ({})", tun),
+            exit,
+            format!("连接通过「{}」的虚拟网卡 IP {} 发出，未经过本机系统代理", tun, local_ip),
+            format!("外部接管网卡 ({})", tun),
+            true,
+        );
+    }
+
+    // 4.6 无具体虚拟网卡 IP 匹配时的兜底判定
+    if !ctx.wingate_enabled && ctx.external_tun_ips.is_empty() {
         if let Some(tun) = ctx.external_tun_adapter.as_deref() {
             let exit = if ctx.external_exit_location.is_empty() {
                 format!("经外部接管网卡 ({})", tun)
@@ -1509,6 +1735,32 @@ fn utf16_to_string(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end]).trim().to_string()
 }
 
+fn is_conflict_tun_adapter_row(alias: &str, desc: &str) -> bool {
+    let lower = format!("{} {}", alias, desc).to_lowercase();
+    !lower.contains("wingatetakeover")
+        && (lower.contains("singbox")
+            || lower.contains("sing-tun")
+            || lower.contains("wintun")
+            || lower.contains("mihomo")
+            || lower.contains("clash")
+            || lower.contains("nekoray")
+            || lower.contains("v2rayn"))
+}
+
+pub fn is_proxy_relay_daemon(lower_exe: &str) -> bool {
+    matches!(
+        lower_exe,
+        "mihomo.exe"
+            | "xray.exe"
+            | "v2ray.exe"
+            | "v2rayn.exe"
+            | "sing-box.exe"
+            | "clash.exe"
+            | "clash-verge.exe"
+            | "wingate.exe"
+    )
+}
+
 pub fn is_physical_network_adapter(if_type: u32, alias: &str, desc: &str) -> bool {
     if if_type != 6 && if_type != 71 {
         return false;
@@ -1608,19 +1860,23 @@ mod tests {
 
     #[test]
     fn test_channel_classification_and_port_risk() {
-        let ctx = ChannelContext {
+        let mut ctx = ChannelContext {
             wingate_enabled: false,
             wingate_port: 7897,
             wingate_node_name: String::new(),
             external_proxy_port: Some(10808),
-            external_tun_adapter: None,
+            external_tun_adapter: Some("singbox_tun".into()),
+            external_tun_ips: vec![Ipv4Addr::new(172, 18, 0, 1)],
             external_exit_location: "🇯🇵 日本 东京".into(),
             domestic_exit_location: "🇨🇳 中国".into(),
             active_adapter_name: "WLAN".into(),
+            ..Default::default()
         };
 
         let (cid, _, exit, _, _, show) = classify_connection_channel(
             "chrome.exe",
+            "",
+            Ipv4Addr::new(127, 0, 0, 1),
             Ipv4Addr::new(127, 0, 0, 1),
             10808,
             &ctx,
@@ -1631,8 +1887,11 @@ mod tests {
         assert!(exit.contains("日本"));
         assert!(show);
 
+        // 从物理网卡 192.168.31.20 发出时应识别为 direct_nic，不会被外部 TUN IP 误伤
         let (cid2, _, _, _, _, show2) = classify_connection_channel(
             "steam.exe",
+            "",
+            Ipv4Addr::new(192, 168, 31, 20),
             Ipv4Addr::new(104, 18, 1, 1),
             443,
             &ctx,
@@ -1641,8 +1900,48 @@ mod tests {
         assert_eq!(cid2, "direct_nic");
         assert!(show2);
 
+        // 从外部虚拟网卡 IP 172.18.0.1 发出的连接（例如 WorkBuddy 被 singbox_tun 截获），即便开启 WinGate 也准确识别为 external_proxy
+        let (cid_tun, _, exit_tun, _, _, show_tun) = classify_connection_channel(
+            "WorkBuddy.exe",
+            r"C:\Program Files\WorkBuddy\WorkBuddy.exe",
+            Ipv4Addr::new(172, 18, 0, 1),
+            Ipv4Addr::new(111, 51, 158, 62),
+            443,
+            &ctx,
+            None,
+        );
+        assert_eq!(cid_tun, "external_proxy");
+        assert!(exit_tun.contains("singbox_tun"));
+        assert!(show_tun);
+
+        // 当 WinGate 开启且 msedge.exe 在直连白名单时，接入 127.0.0.1:7897 应准确归入 direct_nic 而非代理
+        ctx.wingate_enabled = true;
+        ctx.direct_apps.insert("msedge.exe".into());
+        let (cid_edge, _, _, _, _, _) = classify_connection_channel(
+            "msedge.exe",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(127, 0, 0, 1),
+            7897,
+            &ctx,
+            None,
+        );
+        assert_eq!(cid_edge, "direct_nic");
+        let (cid_chrome_wg, _, _, _, _, _) = classify_connection_channel(
+            "chrome.exe",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(127, 0, 0, 1),
+            7897,
+            &ctx,
+            None,
+        );
+        assert_eq!(cid_chrome_wg, "wingate_proxy");
+
         let (cid3, _, _, _, _, show3) = classify_connection_channel(
             "chrome.exe",
+            "",
+            Ipv4Addr::new(192, 168, 31, 20),
             Ipv4Addr::new(192, 168, 1, 1),
             80,
             &ctx,
@@ -1682,6 +1981,11 @@ mod tests {
         assert_eq!(s1.total_up_bps, 0);
         assert!(!s2.adapters.is_empty());
         assert!(!s2.open_ports.is_empty());
+        let (tun_name, tun_ips) = LocalNetMonitor::detect_conflict_tun_ipv4s();
+        println!(
+            "[实测] 外部接管网卡={:?} IPv4={:?}",
+            tun_name, tun_ips
+        );
         assert!(s2.adapters.len() <= 32);
         assert!(s2.open_ports.len() <= 100);
     }

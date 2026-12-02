@@ -120,6 +120,7 @@ impl Database {
                 "bypass_wechat" => settings.bypass_wechat = v != "false",
                 "bypass_edge" => settings.bypass_edge = v != "false",
                 "bypass_qq" => settings.bypass_qq = v != "false",
+                "bypass_workbuddy" => settings.bypass_workbuddy = v != "false",
                 "paused_direct_processes" => {
                     settings.paused_direct_processes = serde_json::from_str(&v).unwrap_or_default();
                 }
@@ -128,10 +129,31 @@ impl Database {
                         settings.custom_direct_processes = list;
                     }
                 }
+                "custom_direct_path_rules" => {
+                    if let Ok(list) = serde_json::from_str::<Vec<String>>(&v) {
+                        settings.custom_direct_path_rules = list;
+                    }
+                }
                 _ => {}
             }
         }
-        settings.custom_direct_processes.retain(|p| !p.eq_ignore_ascii_case("msedge.exe"));
+        let strip_builtin_or_shared = |p: &String| {
+            !matches!(
+                p.to_lowercase().as_str(),
+                "msedge.exe"
+                    | "workbuddy.exe"
+                    | "sandbox-center.exe"
+                    | "betterleaks.exe"
+                    | "sandbox-cli.exe"
+                    | "editor_sdk.exe"
+                    | "wingate.exe"
+                    | "mihomo.exe"
+                    | "crashpad_handler.exe"
+                    | "extension-host.exe"
+            )
+        };
+        settings.custom_direct_processes.retain(strip_builtin_or_shared);
+        settings.paused_direct_processes.retain(strip_builtin_or_shared);
         Ok(settings)
     }
 
@@ -165,7 +187,9 @@ impl Database {
             ("bypass_wechat", settings.bypass_wechat.to_string()),
             ("bypass_edge", settings.bypass_edge.to_string()),
             ("bypass_qq", settings.bypass_qq.to_string()),
+            ("bypass_workbuddy", settings.bypass_workbuddy.to_string()),
             ("custom_direct_processes", custom_procs_json),
+            ("custom_direct_path_rules", serde_json::to_string(&settings.custom_direct_path_rules)?),
             ("paused_direct_processes", serde_json::to_string(&settings.paused_direct_processes)?),
         ];
         for (k, v) in pairs {
@@ -455,9 +479,12 @@ mod tests {
         settings.mixed_port = 7899;
         settings.theme = ThemeMode::Dark;
         assert!(settings.bypass_edge);
+        assert!(settings.bypass_workbuddy);
         settings.bypass_edge = false;
         settings.bypass_qq = false;
+        settings.bypass_workbuddy = false;
         settings.custom_direct_processes = vec!["baidunetdisk.exe".into()];
+        settings.custom_direct_path_rules = vec![r"C:\Program Files\WorkBuddy".into()];
         settings.paused_direct_processes = vec!["example.exe".into()];
         db.save_settings(&settings).unwrap();
 
@@ -468,7 +495,9 @@ mod tests {
         assert!(reloaded.bypass_wechat);
         assert!(!reloaded.bypass_qq);
         assert!(!reloaded.bypass_edge);
+        assert!(!reloaded.bypass_workbuddy);
         assert_eq!(reloaded.custom_direct_processes, vec!["baidunetdisk.exe"]);
+        assert_eq!(reloaded.custom_direct_path_rules, vec![r"C:\Program Files\WorkBuddy"]);
         assert_eq!(reloaded.paused_direct_processes, vec!["example.exe"]);
 
         let rule = PersonalRule {

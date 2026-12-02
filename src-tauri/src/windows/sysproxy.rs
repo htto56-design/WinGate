@@ -185,20 +185,29 @@ pub fn loopback_listening(port: u16) -> bool {
     std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(350)).is_ok()
 }
 
-pub fn restore_on_stop(saved: Option<SystemProxyState>, owned_port: u16, managed_tun: bool) -> Result<()> {
-    let current = read_system_proxy()?;
+#[derive(Debug, PartialEq)]
+pub enum ExitRoute { Previous, Direct, Unchanged }
+
+pub fn restore_on_stop(saved: Option<SystemProxyState>, owned_port: u16, managed_tun: bool) -> Result<ExitRoute> {
+    restore_with(saved, owned_port, managed_tun, read_system_proxy, restore_system_proxy)
+}
+
+pub(crate) fn restore_with(saved: Option<SystemProxyState>, owned_port: u16, managed_tun: bool,
+    read: impl Fn() -> Result<SystemProxyState>, write: impl FnOnce(&SystemProxyState) -> Result<()>,
+) -> Result<ExitRoute> {
+    let current = read()?;
     let using_owned_port = current.enabled && local_proxy_port(&current.server) == Some(owned_port);
     let original_upstream = saved.as_ref().filter(|p| p.enabled).and_then(|p| local_proxy_port(&p.server));
     let lost_upstream = current.enabled && original_upstream.is_some_and(|port|
         local_proxy_port(&current.server) == Some(port) && !loopback_listening(port));
-    if !using_owned_port && !lost_upstream && !(managed_tun && !current.enabled) { return Ok(()); }
+    if !using_owned_port && !lost_upstream && !(managed_tun && !current.enabled) { return Ok(ExitRoute::Unchanged); }
     let direct = SystemProxyState { flags: Some(1), ..Default::default() };
     let target = usable_exit_proxy(saved.unwrap_or(direct), owned_port, loopback_listening);
-    restore_system_proxy(&target)?;
-    let actual = read_system_proxy()?;
+    write(&target)?;
+    let actual = read()?;
     anyhow::ensure!(actual.enabled == target.enabled && (!target.enabled || actual.server == target.server),
         "Windows 尚未恢复原网络，代理核心继续运行，可再次尝试退出");
-    Ok(())
+    Ok(if !target.enabled && target.flags == Some(1) { ExitRoute::Direct } else { ExitRoute::Previous })
 }
 
 /// 恢复强接管开启前保存的 Windows 系统代理状态（避免强接管关闭后破坏用户原有的外部客户端设置）
@@ -267,6 +276,15 @@ pub fn connection_flags(_update: Option<u32>) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_keeps_a_proxy_the_user_selected_after_startup() {
+        let current = SystemProxyState { enabled: true, server: "192.0.2.10:8080".into(), ..Default::default() };
+        let original = SystemProxyState { enabled: true, server: "127.0.0.1:10808".into(), ..Default::default() };
+        let route = restore_with(Some(original), 7897, false, || Ok(current.clone()),
+            |_| panic!("user-selected proxy must stay in place")).unwrap();
+        assert_eq!(route, ExitRoute::Unchanged);
+    }
 
     #[test]
     fn releasing_list_does_not_restore_a_closed_or_self_owned_port() {

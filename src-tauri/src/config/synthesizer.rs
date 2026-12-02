@@ -41,6 +41,15 @@ pub const QQ_DIRECT_PROCESSES: &[&str] = &[
     "QQUrlMgr.exe",
 ];
 
+/// WorkBuddy 全系列主程序与沙盒工具进程名（子目录中的 node.exe 由目录规则自动覆盖）
+pub const WORKBUDDY_DIRECT_PROCESSES: &[&str] = &[
+    "WorkBuddy.exe",
+    "sandbox-center.exe",
+    "betterleaks.exe",
+    "sandbox-cli.exe",
+    "editor_sdk.exe",
+];
+
 const WECHAT_DIRECT_DOMAINS: &[&str] = &[
     "+.weixin.qq.com",
     "+.wx.qq.com",
@@ -78,12 +87,62 @@ pub fn sanitize_process_name(raw: &str) -> String {
     base.to_string()
 }
 
+/// 规范化目录路径规则（用于将软件及其延伸子进程目录整体加入直连白名单，严防误放行系统目录）
+pub fn sanitize_path_rule(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .replace('/', "\\");
+    let clean = trimmed.trim_end_matches('\\').trim().to_string();
+    let len = clean.chars().count();
+    if !(4..=260).contains(&len)
+        || clean.chars().any(|c| c.is_control() || "<>|?*,".contains(c))
+    {
+        return String::new();
+    }
+    let lower = clean.to_lowercase();
+    let segments: Vec<&str> = lower.split('\\').filter(|s| !s.is_empty()).collect();
+    if segments.len() < 2 {
+        return String::new();
+    }
+    if matches!(segments[1], "windows" | "programdata") && segments.len() <= 2 {
+        return String::new();
+    }
+    if matches!(segments[1], "program files" | "program files (x86)") && segments.len() <= 2 {
+        return String::new();
+    }
+    if segments[1] == "users" && segments.len() <= 3 {
+        return String::new();
+    }
+    clean
+}
+
+/// 将 Windows 目录前缀转换为精确安全的 mihomo `PROCESS-PATH-REGEX` 表达式
+pub fn path_rule_to_mihomo_regex(dir: &str) -> String {
+    let mut escaped = String::with_capacity(dir.len() * 2 + 12);
+    escaped.push_str("(?i)^");
+    for ch in dir.chars() {
+        match ch {
+            '\\' | '/' => escaped.push_str(r"(\\|/)"),
+            '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped.push_str(r"(\\|/)");
+    escaped
+}
+
 /// 根据设置汇总所有需要强制走本地宽带直连的进程名列表（不走任何代理）
 pub fn collect_direct_whitelist_processes(
     enabled: bool,
     bypass_wechat: bool,
     bypass_qq: bool,
     bypass_edge: bool,
+    bypass_workbuddy: bool,
     custom: &[String],
 ) -> Vec<String> {
     if !enabled {
@@ -113,7 +172,14 @@ pub fn collect_direct_whitelist_processes(
             push_unique(p);
         }
     }
-    if bypass_edge { push_unique("msedge.exe"); }
+    if bypass_edge {
+        push_unique("msedge.exe");
+    }
+    if bypass_workbuddy {
+        for p in WORKBUDDY_DIRECT_PROCESSES {
+            push_unique(p);
+        }
+    }
     for p in custom {
         push_unique(p);
     }
@@ -133,6 +199,8 @@ pub struct SynthesisParams {
     pub dns_port: u16,
     /// 强制不走代理、始终直连本地网卡的应用进程白名单
     pub direct_whitelist_processes: Vec<String>,
+    /// 强制直连的软件安装目录列表（自动涵盖软件延伸子进程）
+    pub direct_whitelist_path_rules: Vec<String>,
     /// 强接管虚拟网卡下是否对微信核心域名放行国内 DNS 解析
     pub bypass_wechat_dns: bool,
     /// 强接管虚拟网卡下是否对 QQ 核心域名放行国内 DNS 解析
@@ -154,6 +222,8 @@ pub struct ForcePortTakeoverParams {
     pub dns_port: u16,
     /// 强制不走代理、始终直连本地网卡的应用进程白名单
     pub direct_whitelist_processes: Vec<String>,
+    /// 强制直连的软件安装目录列表（自动涵盖软件延伸子进程）
+    pub direct_whitelist_path_rules: Vec<String>,
     /// 强接管虚拟网卡下是否对微信核心域名放行国内 DNS 解析
     pub bypass_wechat_dns: bool,
     /// 强接管虚拟网卡下是否对 QQ 核心域名放行国内 DNS 解析
@@ -445,11 +515,20 @@ pub fn synthesize_runtime_yaml(
 
     let mut final_rules: Vec<Value> = Vec::new();
 
-    // 最高优先级：用户开启的“应用强制本地直连白名单”（例如微信、QQ，绝不走代理）
+    // 最高优先级：用户开启的“应用强制本地直连白名单”（例如微信、QQ、以及软件专属目录子进程，绝不走代理）
     for proc_name in &params.direct_whitelist_processes {
         let clean = sanitize_process_name(proc_name);
         if !clean.is_empty() {
             final_rules.push(Value::String(format!("PROCESS-NAME,{},DIRECT", clean)));
+        }
+    }
+    for dir in &params.direct_whitelist_path_rules {
+        let clean = sanitize_path_rule(dir);
+        if !clean.is_empty() {
+            final_rules.push(Value::String(format!(
+                "PROCESS-PATH-REGEX,{},DIRECT",
+                path_rule_to_mihomo_regex(&clean)
+            )));
         }
     }
 
@@ -723,6 +802,17 @@ pub fn synthesize_force_port_takeover_yaml(params: &ForcePortTakeoverParams) -> 
     for proc_name in bypass_procs {
         rules.push(Value::String(format!("PROCESS-NAME,{proc_name},{direct_target}")));
     }
+    let mut seen_dirs = HashSet::new();
+    for dir in &params.direct_whitelist_path_rules {
+        let clean = sanitize_path_rule(dir);
+        if !clean.is_empty() && seen_dirs.insert(clean.to_lowercase()) {
+            rules.push(Value::String(format!(
+                "PROCESS-PATH-REGEX,{},{}",
+                path_rule_to_mihomo_regex(&clean),
+                direct_target
+            )));
+        }
+    }
 
     // 3. 保留本机回环与局域网内网访问
     for lan_rule in [
@@ -795,6 +885,14 @@ fn build_takeover_dns_map(
         Value::Sequence(vec![
             Value::String("1.1.1.1".into()),
             Value::String("8.8.8.8".into()),
+        ]),
+    );
+    // 让匹配本地直连名单的软件域名优先走干净的国内 DNS，避免受海外 DNS 超时或污染影响
+    dns.insert(
+        "direct-nameserver".into(),
+        Value::Sequence(vec![
+            Value::String("223.5.5.5".into()),
+            Value::String("119.29.29.29".into()),
         ]),
     );
     dns.insert(
@@ -997,7 +1095,8 @@ mod tests {
             force_tun: false,
             physical_interface: None,
             dns_port: 1053,
-            direct_whitelist_processes: collect_direct_whitelist_processes(true, true, true, true, &[]),
+            direct_whitelist_processes: collect_direct_whitelist_processes(true, true, true, true, true, &[]),
+            direct_whitelist_path_rules: vec![r"C:\Users\demo\.workbuddy".into()],
             bypass_wechat_dns: true,
             bypass_qq_dns: true,
         }
@@ -1078,7 +1177,8 @@ proxies:
             use_system_proxy: true, target_port: 10808, target_protocol: "socks5".into(),
             owner_process_name: None, physical_interface: Some("WLAN".into()), mixed_port: 7897,
             controller_port: 19090, controller_secret: "test".into(), dns_port: 1053,
-            direct_whitelist_processes: collect_direct_whitelist_processes(true, false, false, true, &[]),
+            direct_whitelist_processes: collect_direct_whitelist_processes(true, false, false, true, false, &[]),
+            direct_whitelist_path_rules: vec![r"C:\Program Files\WorkBuddy".into()],
             bypass_wechat_dns: false, bypass_qq_dns: false,
         };
         let yaml: Value = serde_yaml::from_str(&synthesize_force_port_takeover_yaml(&p).unwrap()).unwrap();
@@ -1089,9 +1189,11 @@ proxies:
         assert_eq!(direct["ip-version"].as_str(), Some("ipv4"));
         let rules = yaml["rules"].as_sequence().unwrap();
         assert!(rules.iter().any(|r| r.as_str() == Some("PROCESS-NAME,msedge.exe,本地宽带")));
+        assert!(rules.iter().any(|r| r.as_str().is_some_and(|s| s.starts_with("PROCESS-PATH-REGEX,") && s.contains("WorkBuddy") && s.ends_with(",本地宽带"))));
         assert!(!rules.iter().any(|r| r.as_str() == Some("PROCESS-NAME,WinGate.exe,本地宽带")));
         assert_eq!(rules.last().unwrap().as_str(), Some("MATCH,本地强接管出口"));
         p.direct_whitelist_processes.clear();
+        p.direct_whitelist_path_rules.clear();
         assert!(!synthesize_force_port_takeover_yaml(&p).unwrap().contains("msedge.exe"));
         p.physical_interface = None;
         assert!(synthesize_force_port_takeover_yaml(&p).is_err());
@@ -1110,6 +1212,7 @@ proxies:
             true,
             true,
             true,
+            true,
             &["C:\\Apps\\baidunetdisk.exe".into()],
         );
         let yaml = synthesize_force_port_takeover_yaml(&ForcePortTakeoverParams {
@@ -1123,6 +1226,7 @@ proxies:
             controller_secret: "takeovertestsecret".into(),
             dns_port: 11053,
             direct_whitelist_processes: whitelist,
+            direct_whitelist_path_rules: vec![r"C:\Program Files\WorkBuddy".into(), r"C:\Users\htto5\.workbuddy".into()],
             bypass_wechat_dns: true,
             bypass_qq_dns: true,
         })
@@ -1135,6 +1239,11 @@ proxies:
         assert!(yaml.contains("PROCESS-NAME,QQ.exe,DIRECT"));
         assert!(yaml.contains("PROCESS-NAME,QQNT.exe,DIRECT"));
         assert!(yaml.contains("PROCESS-NAME,baidunetdisk.exe,DIRECT"));
+        assert!(yaml.contains("PROCESS-PATH-REGEX,"));
+        // 确认过宽的系统目录会被自动拒绝，不会误放行系统目录
+        assert!(sanitize_path_rule(r"C:\Users\htto5").is_empty());
+        assert!(sanitize_path_rule(r"C:\Program Files").is_empty());
+        assert!(sanitize_path_rule(r"C:\Windows").is_empty());
         assert!(yaml.contains("+.weixin.qq.com"));
         assert!(yaml.contains("+.qq.com"));
         assert!(yaml.contains("nameserver-policy:"));

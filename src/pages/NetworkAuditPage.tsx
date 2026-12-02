@@ -482,7 +482,7 @@ export function NetworkAuditPage({ onHome = false }: { onHome?: boolean }) {
                 </span>
               </div>
               <span className="text-[12px] text-ink-secondary">
-                可在左侧「流量监控」查看详情
+                可在左侧「流量明细」查看详情
               </span>
             </div>
 

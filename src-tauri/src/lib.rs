@@ -148,14 +148,12 @@ pub fn run() {
         std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &wv_dir);
         std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--no-proxy-server");
 
-        let err_log = paths.data_dir.join("startup-error.log");
+        let data_dir = paths.data_dir.clone();
         std::panic::set_hook(Box::new(move |info| {
-            let msg = format!(
-                "[{}] WinGate 异常中断: {}\n",
-                chrono::Local::now().to_rfc3339(),
-                info
+            crate::storage::logs::write_crash_log(
+                &data_dir,
+                &format!("WinGate 异常中断: {info}"),
             );
-            let _ = std::fs::write(&err_log, msg);
         }));
     }
 
@@ -316,6 +314,10 @@ pub fn run() {
             commands::crash_banner_dismiss,
             commands::settings_update,
             commands::telemetry_snapshot,
+            commands::background_processes_scan,
+            commands::background_processes_terminate,
+            commands::background_group_set_direct,
+            commands::background_widgets_uninstall,
         ])
         .build(tauri::generate_context!())
         .expect("构建 WinGate 桌面应用失败");

@@ -7,9 +7,10 @@ use anyhow::{anyhow, Context, Result};
 use chrono::Local;
 
 use crate::config::synthesizer::{
-    collect_direct_whitelist_processes, ensure_geo_files, synthesize_force_port_takeover_yaml,
-    synthesize_runtime_yaml, validate_and_commit_runtime_config, ForcePortTakeoverParams,
-    SynthesisParams, AUTO_FASTEST_GROUP,
+    collect_direct_whitelist_processes, ensure_geo_files, sanitize_path_rule,
+    sanitize_process_name, synthesize_force_port_takeover_yaml, synthesize_runtime_yaml,
+    validate_and_commit_runtime_config, ForcePortTakeoverParams, SynthesisParams,
+    AUTO_FASTEST_GROUP,
 };
 use crate::core::mihomo::{pick_free_loopback_port, MihomoApiClient, MihomoController};
 use crate::models::{
@@ -20,7 +21,7 @@ use crate::storage::db::Database;
 use crate::storage::logs::write_log_line;
 use crate::windows::geo::{DnsCacheIndex, OfflineGeoReader};
 use crate::windows::netmon::LocalNetMonitor;
-use crate::windows::{autostart, rescue, sysproxy};
+use crate::windows::{autostart, procman, rescue, sysproxy};
 
 /// 运行目录与便携数据路径解析
 #[derive(Debug, Clone)]
@@ -124,9 +125,15 @@ fn app_resume_port(saved: Option<&str>, current: Option<u16>) -> Option<u16> {
 enum ExternalMode { Automatic, SystemProxy, AppList }
 
 impl AppSettings {
-    fn active_direct_apps(&self) -> Vec<String> {
-        collect_direct_whitelist_processes(self.direct_app_whitelist_enabled, self.bypass_wechat,
-            self.bypass_qq, self.bypass_edge, &self.custom_direct_processes)
+    pub fn active_direct_apps(&self) -> Vec<String> {
+        collect_direct_whitelist_processes(
+            self.direct_app_whitelist_enabled,
+            self.bypass_wechat,
+            self.bypass_qq,
+            self.bypass_edge,
+            self.bypass_workbuddy,
+            &self.custom_direct_processes,
+        )
     }
 }
 
@@ -158,6 +165,8 @@ pub struct AppState {
     pub mode: Mutex<GatewayMode>,
     pub core_version: Mutex<String>,
     pub last_error: Mutex<Option<String>>,
+    recovery_notice: Mutex<Option<String>>,
+    restart_attempts: std::sync::atomic::AtomicU8,
     pub unclean_exit_detected: AtomicBool,
     pub explicit_exit: AtomicBool,
     pub exit_pending: AtomicBool,
@@ -249,6 +258,8 @@ impl AppState {
             mode: Mutex::new(saved_mode),
             core_version: Mutex::new(String::new()),
             last_error: Mutex::new(None),
+            recovery_notice: Mutex::new(None),
+            restart_attempts: std::sync::atomic::AtomicU8::new(0),
             unclean_exit_detected: AtomicBool::new(unclean),
             explicit_exit: AtomicBool::new(false),
             exit_pending: AtomicBool::new(false),
@@ -320,6 +331,8 @@ impl AppState {
     }
 
     fn write_sentinel(&self) {
+        self.restart_attempts.store(0, Ordering::Relaxed);
+        *self.recovery_notice.lock().unwrap() = None;
         let _ = std::fs::write(&self.paths.sentinel_file, Local::now().to_rfc3339());
     }
 
@@ -380,6 +393,25 @@ impl AppState {
         Ok(())
     }
 
+    /// 合并用户手动保存的目录白名单与正在运行同家族程序的专属衍生目录规则
+    pub fn active_direct_path_rules(&self, settings: &AppSettings) -> Vec<String> {
+        if !settings.direct_app_whitelist_enabled {
+            return Vec::new();
+        }
+        let mut dirs = settings.custom_direct_path_rules.clone();
+        let active_apps = settings.active_direct_apps();
+        if !active_apps.is_empty() {
+            dirs.extend(procman::discover_running_family_path_rules(&active_apps));
+        }
+        procman::compact_safe_path_rules(dirs)
+    }
+
+    /// 供后台扫描命令与退出命令读取当前有效白名单（进程名 + 目录规则）
+    pub fn current_direct_apps_and_paths(&self) -> (Vec<String>, Vec<String>) {
+        let settings = self.settings.lock().unwrap().clone();
+        (settings.active_direct_apps(), self.active_direct_path_rules(&settings))
+    }
+
     pub fn build_synthesis_params(&self) -> Result<SynthesisParams> {
         let settings = self.settings.lock().unwrap().clone();
         let mode = *self.mode.lock().unwrap();
@@ -405,6 +437,7 @@ impl AppState {
         };
 
         let direct_whitelist_processes = settings.active_direct_apps();
+        let direct_whitelist_path_rules = self.active_direct_path_rules(&settings);
 
         Ok(SynthesisParams {
             mixed_port: settings.mixed_port,
@@ -416,6 +449,7 @@ impl AppState {
             physical_interface,
             dns_port: pick_free_loopback_port(1053),
             direct_whitelist_processes,
+            direct_whitelist_path_rules,
             bypass_wechat_dns: settings.direct_app_whitelist_enabled && settings.bypass_wechat,
             bypass_qq_dns: settings.direct_app_whitelist_enabled && settings.bypass_qq,
         })
@@ -571,24 +605,77 @@ impl AppState {
         Ok(())
     }
 
-    pub async fn try_restart_core_locked(&self) -> Result<()> {
-        let _guard = self.op_lock.lock().await;
-        if !*self.enabled.lock().unwrap() {
-            return Ok(());
-        }
+    async fn restart_core(&self) -> Result<()> {
         let runtime_yaml = self.paths.runtime_yaml_path();
-        if !runtime_yaml.exists() {
-            return Ok(());
-        }
+        anyhow::ensure!(runtime_yaml.is_file(), "缺少代理运行配置");
         {
             let mut ctrl = self.mihomo.lock().unwrap();
             ctrl.spawn_process(&self.paths.mihomo_bin, &self.paths.runtime_dir, &runtime_yaml)?;
         }
         let api = self.api_client();
-        api.wait_until_ready(Duration::from_secs(4)).await?;
+        if let Err(error) = api.wait_until_ready(Duration::from_secs(4)).await {
+            self.mihomo.lock().unwrap().stop_process();
+            return Err(error);
+        }
         *self.status.lock().unwrap() = CoreStatus::Running;
         *self.last_error.lock().unwrap() = None;
         Ok(())
+    }
+
+    /// Recheck under the same lock used by manual switching and shutdown.
+    pub async fn recover_crashed_core(&self, restore: impl FnOnce(Option<sysproxy::SystemProxyState>, u16, bool) -> Result<sysproxy::ExitRoute>) -> bool {
+        let _guard = self.op_lock.lock().await;
+        if self.exit_pending.load(Ordering::SeqCst) || !*self.enabled.lock().unwrap() || self.mihomo.lock().unwrap().is_alive() {
+            return false;
+        }
+        let attempts = self.restart_attempts.load(Ordering::Relaxed);
+        let message = if attempts < 3 {
+            let attempt = attempts + 1;
+            self.restart_attempts.store(attempt, Ordering::Relaxed);
+            match self.restart_core().await {
+                Ok(()) => {
+                    self.restart_attempts.store(0, Ordering::Relaxed);
+                    Some("后台代理已自动重启，可以继续使用当前线路。".to_owned())
+                }
+                Err(e) => {
+                    self.append_log(&format!("后台代理第 {attempt} 次重启失败：{e}"));
+                    if attempt < 3 {
+                        *self.status.lock().unwrap() = CoreStatus::Starting;
+                        Some(format!("后台代理已中断，正在重试（已尝试 {attempt}/3 次）。"))
+                    } else { None }
+                }
+            }
+        } else { None };
+        let message = match message {
+            Some(message) => message,
+            None => {
+                let saved = self.saved_sysproxy_before_takeover.lock().unwrap().clone();
+                let was_takeover = self.force_takeover.lock().unwrap().enabled;
+                let tun = was_takeover && self.app_proxy_entry().is_none();
+                match restore(saved, self.active_mixed_port(), tun) {
+                    Ok(route) => {
+                        self.finish_stop(was_takeover);
+                        if let Err(e) = self.db.set_meta_value(RESUME_APP_ROUTES, "") {
+                            self.append_log(&format!("清除开机自动恢复名单标记失败：{e}"));
+                        }
+                        match route {
+                            sysproxy::ExitRoute::Previous => "后台代理连续三次重启失败，WinGate 已暂停，Windows 已恢复原来的代理设置。",
+                            sysproxy::ExitRoute::Direct => "后台代理连续三次重启失败，WinGate 已暂停，Windows 已切回直连。",
+                            sysproxy::ExitRoute::Unchanged => "后台代理连续三次重启失败，WinGate 已暂停，已保留 Windows 当前使用的网络设置。",
+                        }.into()
+                    }
+                    Err(e) => {
+                        *self.status.lock().unwrap() = CoreStatus::Error;
+                        format!("后台代理已中断，恢复 Windows 网络设置失败，将自动重试。{e}")
+                    }
+                }
+            }
+        };
+        let mut notice = self.recovery_notice.lock().unwrap();
+        if notice.as_ref() == Some(&message) { return false; }
+        self.append_log(&message);
+        *notice = Some(message);
+        true
     }
 
     pub async fn stop_gateway(&self) -> Result<()> {
@@ -606,7 +693,13 @@ impl AppState {
             let managed_tun = was_takeover && self.app_proxy_entry().is_none();
             sysproxy::restore_on_stop(previous, self.active_mixed_port(), managed_tun)?;
         }
+        self.finish_stop(was_takeover);
+        Ok(())
+    }
+
+    fn finish_stop(&self, was_takeover: bool) {
         self.mihomo.lock().unwrap().stop_process();
+        *self.recovery_notice.lock().unwrap() = None;
         *self.enabled.lock().unwrap() = false;
         *self.status.lock().unwrap() = CoreStatus::Paused;
         *self.active_external_takeover.lock().unwrap() = None;
@@ -618,47 +711,38 @@ impl AppState {
         }
         if was_takeover { let _ = rescue::flush_system_dns(); }
         self.clear_sentinel();
-        Ok(())
     }
 
     async fn probe_local_proxy_port(port: u16, requested_proto: &str) -> Result<String> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpStream;
-
-        let addr = format!("127.0.0.1:{}", port);
-        let mut stream = tokio::time::timeout(Duration::from_millis(600), TcpStream::connect(&addr))
-            .await
-            .map_err(|_| {
-                anyhow!(
-                    "本地端口 {} 连接超时，请先确认对应的代理软件已经打开",
-                    port
-                )
-            })?
-            .map_err(|_| {
-                anyhow!(
-                    "本地端口 {} 当前未启动，请先打开对应的代理软件",
-                    port
-                )
-            })?;
-
-        if requested_proto.eq_ignore_ascii_case("http") {
-            return Ok("http".into());
+        let protocols: &[&str] = match requested_proto.to_ascii_lowercase().as_str() {
+            "auto" => &["socks5", "http"],
+            "socks5" => &["socks5"],
+            "http" => &["http"],
+            _ => anyhow::bail!("不支持的本机代理协议：{requested_proto}"),
+        };
+        for &protocol in protocols {
+            let scheme = if protocol == "socks5" { "socks5h" } else { "http" };
+            let proxy = reqwest::Proxy::all(format!("{scheme}://127.0.0.1:{port}"))?;
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .proxy(proxy)
+                .connect_timeout(Duration::from_secs(3))
+                .timeout(Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?;
+            // A completed HTTPS handshake through this port proves forwarding. A local
+            // web server returning 200 to CONNECT alone cannot satisfy this check.
+            let first = client.head("https://www.baidu.com/favicon.ico").send();
+            let second = client.head("https://www.cloudflare.com/cdn-cgi/trace").send();
+            tokio::pin!(first, second);
+            let forwarded = tokio::select! {
+                result = &mut first => result.is_ok() || second.await.is_ok(),
+                result = &mut second => result.is_ok() || first.await.is_ok(),
+            };
+            if forwarded { return Ok(protocol.to_owned()); }
         }
-        if requested_proto.eq_ignore_ascii_case("socks5") {
-            return Ok("socks5".into());
-        }
+        anyhow::bail!("端口 {port} 未能通过代理转发 HTTPS 请求，请检查代理协议、上游网络或选择其他端口")
 
-        if stream.write_all(&[0x05, 0x01, 0x00]).await.is_ok() {
-            let mut resp = [0u8; 2];
-            if let Ok(Ok(2)) =
-                tokio::time::timeout(Duration::from_millis(350), stream.read_exact(&mut resp)).await
-            {
-                if resp[0] == 0x05 && resp[1] == 0x00 {
-                    return Ok("socks5".into());
-                }
-            }
-        }
-        Ok("http".into())
     }
 
     /// 极速刷新强制接管状态（使用 < 1ms 的纯 LISTEN 扫描，零卡顿）
@@ -729,9 +813,13 @@ impl AppState {
         let previous = std::mem::replace(&mut *self.settings.lock().unwrap(), settings.clone());
         if !reload { return Ok(()); }
         let names = |s: &AppSettings| s.active_direct_apps().into_iter().map(|n| n.to_lowercase()).collect::<std::collections::HashSet<_>>();
-        let changed = (previous.mixed_port == settings.mixed_port)
+        let changed = (previous.mixed_port == settings.mixed_port
+            && previous.custom_direct_path_rules == settings.custom_direct_path_rules)
             .then(|| names(&previous).symmetric_difference(&names(settings)).cloned().collect());
-        let result = if self.list_owns_core() && settings.active_direct_apps().is_empty() {
+        let result = if self.list_owns_core()
+            && settings.active_direct_apps().is_empty()
+            && self.active_direct_path_rules(settings).is_empty()
+        {
             self.stop_gateway_inner(true)
         } else {
             self.apply_runtime_policy_change(changed.as_ref()).await
@@ -743,16 +831,46 @@ impl AppState {
             self.apply_runtime_policy_change(changed.as_ref()).await.context("恢复原分流规则失败")?;
             return Err(err);
         }
-        self.append_log(&format!("分流设置已更新：Edge 直连规则={}，生效名单中的程序数={}，WinGate 代理运行={}",
+        self.append_log(&format!("分流设置已更新：Edge 直连规则={}，生效名单中的程序数={}，目录规则数={}，WinGate 代理运行={}",
             settings.direct_app_whitelist_enabled && settings.bypass_edge,
-            settings.active_direct_apps().len(), *self.enabled.lock().unwrap()));
+            settings.active_direct_apps().len(),
+            settings.custom_direct_path_rules.len(),
+            *self.enabled.lock().unwrap()));
         Ok(())
     }
 
-    pub async fn apply_app_routes(&self) -> Result<()> {
-        let _guard = self.op_lock.lock().await;
+    fn detect_upstream_proxy_port_fallback(&self) -> Result<u16> {
+        let proxy = sysproxy::read_system_proxy()?;
+        if let Some(p) = proxy.enabled.then(|| sysproxy::local_proxy_port(&proxy.server)).flatten() {
+            return Ok(p);
+        }
+        let own_mixed = self.settings.lock().unwrap().mixed_port;
+        if let Some(saved) = self.db.get_meta_value(RESUME_APP_ROUTES)? {
+            if let Ok(p) = saved.trim().parse::<u16>() {
+                if p >= 1024 && p != own_mixed && sysproxy::loopback_listening(p) {
+                    return Ok(p);
+                }
+            }
+        }
+        let ft_port = self.force_takeover.lock().unwrap().target_port;
+        if ft_port >= 1024 && ft_port != own_mixed && sysproxy::loopback_listening(ft_port) {
+            return Ok(ft_port);
+        }
+        let fast_ports = LocalNetMonitor::scan_listen_ports_fast();
+        let candidates = LocalNetMonitor::detect_local_proxy_ports(&fast_ports, own_mixed);
+        if candidates.len() == 1 {
+            return Ok(candidates[0].port);
+        }
+        anyhow::bail!("未检测到唯一的本机系统代理，请在「电脑代理」选择来源并开启")
+    }
+
+    async fn apply_app_routes_locked(&self) -> Result<()> {
         self.ensure_proxy_allowed()?;
-        anyhow::ensure!(!self.settings.lock().unwrap().active_direct_apps().is_empty(), "请先选择要走本地网络的软件");
+        let has_rules = {
+            let s = self.settings.lock().unwrap();
+            !s.active_direct_apps().is_empty() || !self.active_direct_path_rules(&s).is_empty()
+        };
+        anyhow::ensure!(has_rules, "请先选择要走本地网络的软件");
         if let Some((entry, _)) = self.app_proxy_entry() {
             let current = sysproxy::read_system_proxy()?;
             if !current.enabled || sysproxy::local_proxy_port(&current.server) != Some(entry)
@@ -760,13 +878,115 @@ impl AppState {
                 sysproxy::claim_app_proxy(entry)?;
             }
         } else if !*self.enabled.lock().unwrap() {
-            let proxy = sysproxy::read_system_proxy()?;
-            let port = proxy.enabled.then(|| sysproxy::local_proxy_port(&proxy.server)).flatten()
-                .context("未检测到唯一的本机系统代理，请在「电脑代理」选择来源并开启")?;
+            let port = self.detect_upstream_proxy_port_fallback()?;
             self.start_takeover_locked(Some("external_port".into()), Some(port), Some("auto".into()), ExternalMode::AppList).await?;
         }
         if let Some(context) = self.active_external_takeover.lock().unwrap().as_ref().filter(|ctx| ctx.list_owned) {
             self.db.set_meta_value(RESUME_APP_ROUTES, &context.target_port.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub async fn apply_app_routes(&self) -> Result<()> {
+        let _guard = self.op_lock.lock().await;
+        self.apply_app_routes_locked().await
+    }
+
+    /// 供左侧「后台管理」整组一键设置/取消本地网络直连，自动同步预设/自定义进程名及衍生目录规则
+    pub async fn set_background_group_direct(
+        &self,
+        exe_names: Vec<String>,
+        path_rules: Vec<String>,
+        enabled: bool,
+    ) -> Result<()> {
+        let _guard = self.op_lock.lock().await;
+        let mut next = self.settings.lock().unwrap().clone();
+        if enabled && !next.direct_app_whitelist_enabled {
+            next.bypass_edge = false;
+            next.bypass_wechat = false;
+            next.bypass_qq = false;
+            next.bypass_workbuddy = false;
+            next.custom_direct_path_rules.clear();
+            for name in next.custom_direct_processes.drain(..) {
+                if !next.paused_direct_processes.iter().any(|p| p.eq_ignore_ascii_case(&name)) {
+                    next.paused_direct_processes.push(name);
+                }
+            }
+            next.direct_app_whitelist_enabled = true;
+        }
+
+        let is_edge_exe = |lower: &str| lower == "msedge.exe";
+        let is_wechat_exe = |lower: &str| {
+            crate::config::synthesizer::WECHAT_DIRECT_PROCESSES
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(lower))
+        };
+        let is_qq_exe = |lower: &str| {
+            crate::config::synthesizer::QQ_DIRECT_PROCESSES
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(lower))
+        };
+        let is_workbuddy_exe = |lower: &str| {
+            crate::config::synthesizer::WORKBUDDY_DIRECT_PROCESSES
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(lower))
+        };
+
+        for raw in &exe_names {
+            let clean = sanitize_process_name(raw);
+            if clean.is_empty() {
+                continue;
+            }
+            let lower = clean.to_lowercase();
+            if is_edge_exe(&lower) {
+                next.bypass_edge = enabled;
+                continue;
+            }
+            if is_wechat_exe(&lower) {
+                next.bypass_wechat = enabled;
+                continue;
+            }
+            if is_qq_exe(&lower) {
+                next.bypass_qq = enabled;
+                continue;
+            }
+            if is_workbuddy_exe(&lower) {
+                next.bypass_workbuddy = enabled;
+                continue;
+            }
+            if enabled {
+                next.paused_direct_processes.retain(|p| !p.eq_ignore_ascii_case(&clean));
+                if !next.custom_direct_processes.iter().any(|p| p.eq_ignore_ascii_case(&clean)) {
+                    next.custom_direct_processes.push(clean);
+                }
+            } else {
+                next.custom_direct_processes.retain(|p| !p.eq_ignore_ascii_case(&clean));
+                if !next.paused_direct_processes.iter().any(|p| p.eq_ignore_ascii_case(&clean)) {
+                    next.paused_direct_processes.push(clean);
+                }
+            }
+        }
+
+        for raw_dir in &path_rules {
+            let clean_dir = sanitize_path_rule(raw_dir);
+            if clean_dir.is_empty() {
+                continue;
+            }
+            if enabled {
+                if !next.custom_direct_path_rules.iter().any(|p| p.eq_ignore_ascii_case(&clean_dir)) {
+                    next.custom_direct_path_rules.push(clean_dir);
+                }
+            } else {
+                next.custom_direct_path_rules.retain(|p| !p.eq_ignore_ascii_case(&clean_dir));
+            }
+        }
+
+        self.save_policy_settings(&next, true).await?;
+
+        if enabled && self.direct_backup()?.is_none() {
+            if let Err(err) = self.apply_app_routes_locked().await {
+                self.append_log(&format!("已将后台程序组保存为本地直连（分流核心暂未激活）：{err}"));
+            }
         }
         Ok(())
     }
@@ -791,12 +1011,21 @@ impl AppState {
         let previous = self.db.get_meta_value(RESUME_APP_ROUTES)?;
         if *self.enabled.lock().unwrap() || self.direct_backup()?.is_some() { return Ok(false); }
         let settings = self.settings.lock().unwrap().clone();
-        if settings.active_direct_apps().is_empty() { return Ok(false); }
+        if settings.active_direct_apps().is_empty() && self.active_direct_path_rules(&settings).is_empty() {
+            return Ok(false);
+        }
         // A fresh install has preset defaults too. Only migrate a list already saved on disk.
         if previous.is_none() && self.db.get_meta_value("bypass_edge")?.is_none() { return Ok(false); }
         let proxy = sysproxy::read_system_proxy()?;
         let current = proxy.enabled.then(|| sysproxy::local_proxy_port(&proxy.server)).flatten();
-        let Some(port) = app_resume_port(previous.as_deref(), current) else { return Ok(false); };
+        let port = match app_resume_port(previous.as_deref(), current) {
+            Some(p) => p,
+            None if current.is_none() => match previous.as_deref().and_then(|s| s.parse::<u16>().ok()) {
+                Some(p) if p >= 1024 && sysproxy::loopback_listening(p) => p,
+                _ => return Ok(false),
+            },
+            None => return Ok(false),
+        };
         self.start_takeover_locked(Some("external_port".into()), Some(port), Some("auto".into()), ExternalMode::AppList).await?;
         self.db.set_meta_value(RESUME_APP_ROUTES, &port.to_string())?;
         self.append_log(&format!("已恢复软件直连名单：Windows 入口 {}，原代理端口 {port}", self.active_mixed_port()));
@@ -949,6 +1178,7 @@ impl AppState {
 
             let settings = self.settings.lock().unwrap().clone();
             let direct_whitelist = settings.active_direct_apps();
+            let direct_path_rules = self.active_direct_path_rules(&settings);
 
             let yaml = synthesize_force_port_takeover_yaml(&ForcePortTakeoverParams {
                 use_system_proxy,
@@ -961,6 +1191,7 @@ impl AppState {
                 controller_secret: ctrl_secret,
                 dns_port,
                 direct_whitelist_processes: direct_whitelist,
+                direct_whitelist_path_rules: direct_path_rules,
                 bypass_wechat_dns: settings.direct_app_whitelist_enabled && settings.bypass_wechat,
                 bypass_qq_dns: settings.direct_app_whitelist_enabled && settings.bypass_qq,
             })?;
@@ -1061,6 +1292,7 @@ impl AppState {
                 };
                 let settings = self.settings.lock().unwrap().clone();
                 let direct_whitelist = settings.active_direct_apps();
+                let direct_path_rules = self.active_direct_path_rules(&settings);
                 let yaml = synthesize_force_port_takeover_yaml(&ForcePortTakeoverParams {
                     use_system_proxy: ctx.use_system_proxy,
                     target_port: ctx.target_port,
@@ -1072,6 +1304,7 @@ impl AppState {
                     controller_secret: ctrl_secret,
                     dns_port: ctx.dns_port,
                     direct_whitelist_processes: direct_whitelist,
+                    direct_whitelist_path_rules: direct_path_rules,
                     bypass_wechat_dns: settings.direct_app_whitelist_enabled
                         && settings.bypass_wechat,
                     bypass_qq_dns: settings.direct_app_whitelist_enabled && settings.bypass_qq,
@@ -1161,7 +1394,11 @@ impl AppState {
         }
         let restore = async {
             if let Some((kind, port, protocol)) = backup.takeover {
-                if backup.list_owned && self.settings.lock().unwrap().active_direct_apps().is_empty() {
+                let has_any_direct_rules = {
+                    let s = self.settings.lock().unwrap().clone();
+                    !s.active_direct_apps().is_empty() || !self.active_direct_path_rules(&s).is_empty()
+                };
+                if backup.list_owned && !has_any_direct_rules {
                     if let Some(prev) = backup.previous_system_proxy {
                         let target = sysproxy::usable_exit_proxy(prev, self.active_mixed_port(), sysproxy::loopback_listening);
                         sysproxy::restore_system_proxy(&target)?;
@@ -1269,6 +1506,7 @@ impl AppState {
 
     pub async fn run_network_rescue(&self) -> RescueReport {
         let _guard = self.op_lock.lock().await;
+        *self.recovery_notice.lock().unwrap() = None;
         let _ = self.db.set_meta_value(RESUME_APP_ROUTES, "");
         let mut steps = Vec::new();
 
@@ -1345,6 +1583,7 @@ impl AppState {
             .and_then(|list| list.into_iter().find(|s| s.is_active).map(|s| s.id));
 
         GatewaySnapshot {
+            recovery_notice: self.recovery_notice.lock().unwrap().clone(),
             status,
             enabled,
             mode,
@@ -1391,6 +1630,79 @@ mod tests {
             sentinel_file: data_dir.join(".running_session"),
             data_dir,
         }
+    }
+
+    #[tokio::test]
+    async fn core_crash_falls_back_after_three_failures_and_retries_windows() -> Result<()> {
+        use std::cell::RefCell;
+        use std::net::TcpListener;
+        for upstream_available in [true, false] {
+            let paths = test_paths();
+            let state = AppState::initialize_at(paths.clone())?;
+            let upstream = TcpListener::bind(("127.0.0.1", 0))?;
+            let upstream_port = upstream.local_addr()?.port();
+            let _listening = upstream_available.then_some(upstream);
+            let proxy = |port| sysproxy::SystemProxyState {
+                enabled: true, flags: Some(3), server: sysproxy::format_local_proxy_server(port),
+                ..Default::default()
+            };
+            let windows = RefCell::new(proxy(state.active_mixed_port()));
+            *state.saved_sysproxy_before_takeover.lock().unwrap() = Some(proxy(upstream_port));
+            *state.enabled.lock().unwrap() = true;
+            state.db.set_meta_value(RESUME_APP_ROUTES, &upstream_port.to_string())?;
+            for attempt in 1..=2 {
+                assert!(state.recover_crashed_core(|_, _, _| panic!("restored too soon")).await);
+                assert_eq!(state.restart_attempts.load(Ordering::Relaxed), attempt);
+                assert!(*state.enabled.lock().unwrap());
+            }
+            assert!(state.recover_crashed_core(|_, _, _| anyhow::bail!("Windows refused the write")).await);
+            assert!(state.saved_sysproxy_before_takeover.lock().unwrap().is_some());
+            assert_eq!(state.gateway_snapshot().status, CoreStatus::Error);
+            assert!(state.recover_crashed_core(|saved, port, tun| {
+                sysproxy::restore_with(saved, port, tun, || Ok(windows.borrow().clone()),
+                    |target| { *windows.borrow_mut() = target.clone(); Ok(()) })
+            }).await);
+            let snapshot = state.gateway_snapshot();
+            assert!(!snapshot.enabled);
+            assert_eq!(snapshot.status, CoreStatus::Paused);
+            assert_eq!(windows.borrow().enabled, upstream_available);
+            if upstream_available { assert_eq!(windows.borrow().server, proxy(upstream_port).server); }
+            else { assert_eq!(windows.borrow().flags, Some(1)); }
+            assert!(snapshot.recovery_notice.unwrap().contains(if upstream_available { "原来的代理" } else { "直连" }));
+            assert_eq!(state.db.get_meta_value(RESUME_APP_ROUTES)?.as_deref(), Some(""));
+            assert!(!state.recover_crashed_core(|_, _, _| panic!("already paused")).await);
+            drop(state);
+            std::fs::remove_dir_all(paths.data_dir)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn core_crash_restarts_the_real_child_without_changing_windows() -> Result<()> {
+        let mut paths = test_paths();
+        paths.resources_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
+        paths.mihomo_bin = paths.resources_dir.join("mihomo.exe");
+        let state = AppState::initialize_at(paths.clone())?;
+        let ctrl_port = pick_free_loopback_port(39090);
+        let entry = pick_free_loopback_port(37897);
+        let secret = {
+            let mut ctrl = state.mihomo.lock().unwrap();
+            ctrl.controller_port = ctrl_port;
+            ctrl.secret.clone()
+        };
+        std::fs::write(paths.runtime_yaml_path(), format!(
+            "mixed-port: {entry}\nexternal-controller: 127.0.0.1:{ctrl_port}\nsecret: {secret}\nallow-lan: false\nrules:\n  - MATCH,DIRECT\n"
+        ))?;
+        *state.enabled.lock().unwrap() = true;
+        assert!(state.recover_crashed_core(|_, _, _| panic!("unexpected Windows change")).await);
+        assert!(state.mihomo.lock().unwrap().is_alive());
+        assert_eq!(state.gateway_snapshot().status, CoreStatus::Running);
+        assert!(state.gateway_snapshot().recovery_notice.unwrap().contains("已自动重启"));
+        assert!(!state.recover_crashed_core(|_, _, _| panic!("healthy core")).await);
+        drop(state);
+        std::fs::remove_dir_all(paths.data_dir)?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -1475,6 +1787,7 @@ mod tests {
         settings.mixed_port = pick_free_loopback_port(27897);
         settings.bypass_wechat = false;
         settings.bypass_qq = false;
+        settings.bypass_workbuddy = false;
 
         let verify_edge = std::env::var_os("WINGATE_LIVE_VERIFY_EDGE").is_some();
         let baseline = if verify_edge { Some(edge_asn(&paths.data_dir.join("edge-before")).await?) } else { None };
@@ -1564,5 +1877,305 @@ mod tests {
         assert!(!initial.gateway.enabled);
         assert_eq!(initial.gateway.mixed_port, initial.settings.mixed_port);
         assert!(initial.subscriptions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn upstream_probe_rejects_plain_web_service_even_if_it_returns_200() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+                });
+            }
+        });
+        for protocol in ["auto", "http", "socks5"] {
+            assert!(AppState::probe_local_proxy_port(port, protocol).await.is_err());
+        }
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "Read-only integration check through an explicitly selected local proxy"]
+    async fn verify_existing_local_proxy_forwarding() -> Result<()> {
+        let port = std::env::var("WINGATE_VERIFY_PROXY_PORT")?.parse::<u16>()?;
+        let protocol = AppState::probe_local_proxy_port(port, "auto").await?;
+        println!("Local proxy {port} verified using {protocol}");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn background_group_direct_switch_persists_and_validates_with_real_mihomo() -> Result<()> {
+        let mut paths = test_paths();
+        let data_dir = paths.data_dir.clone();
+        paths.resources_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
+        paths.mihomo_bin = paths.resources_dir.join("mihomo.exe");
+
+        let state = AppState::initialize_at(paths.clone())?;
+        // 注意：提前确保测试不会自动触发外部系统代理：开启一键直连备份标记使 `direct_backup().is_some()` 避免自动启动代理核心修改宿主 WinINet，专注验证持久化、设置整合、目录规则合并及真实 mihomo -t 配置校验
+        state.db.set_meta_value(
+            DIRECT_BACKUP_KEY,
+            &serde_json::to_string(&DirectBackup {
+                flags: DIRECT_ONLY,
+                gateway_running: false,
+                takeover: None,
+                use_system_proxy: false,
+                list_owned: false,
+                previous_system_proxy: None,
+            })?,
+        )?;
+
+        let mut paused = state.settings.lock().unwrap().clone();
+        paused.direct_app_whitelist_enabled = false;
+        paused.bypass_edge = true;
+        paused.custom_direct_processes.push("Reader.exe".into());
+        paused.custom_direct_path_rules.push(r"C:\Reader".into());
+        state.save_policy_settings(&paused, false).await?;
+        let exes = vec!["wpscloudsvr.exe".into(), "wpsnotify.exe".into()];
+        let dirs = vec![r"C:\Users\demo\AppData\Local\Kingsoft\WPS Office".into()];
+
+        state
+            .set_background_group_direct(exes.clone(), dirs.clone(), true)
+            .await?;
+
+        // 验证重新打开 AppState 后配置持久存在
+        drop(state);
+        let reloaded = AppState::initialize_at(paths.clone())?;
+        let settings = reloaded.settings.lock().unwrap().clone();
+        assert!(!settings.bypass_edge);
+        assert!(settings.paused_direct_processes.iter().any(|p| p == "Reader.exe"));
+        assert!(!settings.custom_direct_processes.iter().any(|p| p == "Reader.exe"));
+        assert!(!settings.custom_direct_path_rules.iter().any(|p| p == r"C:\Reader"));
+        assert!(settings.direct_app_whitelist_enabled);
+        assert!(settings.custom_direct_processes.iter().any(|p| p == "wpscloudsvr.exe"));
+        assert!(settings.custom_direct_processes.iter().any(|p| p == "wpsnotify.exe"));
+        assert!(settings
+            .custom_direct_path_rules
+            .iter()
+            .any(|d| d.contains("WPS Office")));
+
+        let yaml = synthesize_force_port_takeover_yaml(&ForcePortTakeoverParams {
+            use_system_proxy: true,
+            target_port: 10808,
+            target_protocol: "socks5".into(),
+            owner_process_name: None,
+            physical_interface: Some("WLAN".into()),
+            mixed_port: 27897,
+            controller_port: 29090,
+            controller_secret: "test".into(),
+            dns_port: 11053,
+            direct_whitelist_processes: settings.active_direct_apps(),
+            direct_whitelist_path_rules: reloaded.active_direct_path_rules(&settings),
+            bypass_wechat_dns: false,
+            bypass_qq_dns: false,
+        })?;
+        assert!(yaml.contains("PROCESS-NAME,wpscloudsvr.exe,本地宽带"));
+        assert!(yaml.contains("PROCESS-PATH-REGEX,"));
+        if paths.mihomo_bin.exists() {
+            let committed =
+                validate_and_commit_runtime_config(&paths.mihomo_bin, &paths.runtime_dir, &yaml)?;
+            assert!(committed.exists());
+        }
+
+        // 关闭开关并验证全部移出
+        reloaded
+            .set_background_group_direct(exes, dirs, false)
+            .await?;
+        let after = reloaded.settings.lock().unwrap().clone();
+        assert!(!after.custom_direct_processes.iter().any(|p| p == "wpscloudsvr.exe"));
+        assert!(after.custom_direct_path_rules.is_empty());
+
+        drop(reloaded);
+        let _ = std::fs::remove_dir_all(data_dir);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct_whitelist_master_off_with_path_rules_and_tun_yaml_validates() -> Result<()> {
+        let mut paths = test_paths();
+        let data_dir = paths.data_dir.clone();
+        paths.resources_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
+        paths.mihomo_bin = paths.resources_dir.join("mihomo.exe");
+
+        let state = AppState::initialize_at(paths.clone())?;
+        let mut settings = state.settings.lock().unwrap().clone();
+        settings.direct_app_whitelist_enabled = false;
+        settings.custom_direct_path_rules = vec![r"C:\Program Files\WorkBuddy".into()];
+        assert!(state.active_direct_path_rules(&settings).is_empty());
+
+        settings.direct_app_whitelist_enabled = true;
+        settings.custom_direct_processes = vec!["WorkBuddy.exe".into()];
+        let active_paths = state.active_direct_path_rules(&settings);
+        assert!(active_paths
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(r"C:\Program Files\WorkBuddy")));
+
+        for use_system_proxy in [false, true] {
+            let yaml = synthesize_force_port_takeover_yaml(&ForcePortTakeoverParams {
+                use_system_proxy,
+                target_port: 10808,
+                target_protocol: "socks5".into(),
+                owner_process_name: None,
+                physical_interface: Some("WLAN".into()),
+                mixed_port: 27897,
+                controller_port: 29090,
+                controller_secret: "test".into(),
+                dns_port: 11053,
+                direct_whitelist_processes: settings.active_direct_apps(),
+                direct_whitelist_path_rules: active_paths.clone(),
+                bypass_wechat_dns: true,
+                bypass_qq_dns: true,
+            })?;
+            assert!(yaml.contains("PROCESS-PATH-REGEX,"));
+            if !use_system_proxy {
+                assert!(yaml.contains("direct-nameserver:"));
+                assert!(yaml.contains("PROCESS-NAME,WorkBuddy.exe,DIRECT"));
+            } else {
+                assert!(yaml.contains("PROCESS-NAME,WorkBuddy.exe,本地宽带"));
+            }
+            if paths.mihomo_bin.exists() {
+                let committed = validate_and_commit_runtime_config(
+                    &paths.mihomo_bin,
+                    &paths.runtime_dir,
+                    &yaml,
+                )?;
+                assert!(committed.exists());
+            }
+        }
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_dir);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "Live Windows test with ProxyEnable=0 and local listening upstream (e.g. 10808)."]
+    async fn live_direct_switch_works_when_system_proxy_disabled_and_restores_cleanly() -> Result<()> {
+        use std::path::Path;
+        struct Restore(sysproxy::SystemProxyState);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = sysproxy::restore_system_proxy(&self.0);
+            }
+        }
+
+        let mut original = sysproxy::read_system_proxy()?;
+        original.flags = Some(sysproxy::connection_flags(None)?);
+        let restore = Restore(original.clone());
+
+        let paths = test_paths();
+        let data_dir = paths.data_dir.clone();
+        let resources = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+        std::fs::create_dir_all(&paths.resources_dir)?;
+        for file in ["mihomo.exe", "country.mmdb", "geoip.dat", "geosite.dat", "wintun.dll"] {
+            std::fs::copy(resources.join(file), paths.resources_dir.join(file))?;
+        }
+
+        let state = AppState::initialize_at(paths.clone())?;
+        {
+            let mut ctrl = state.mihomo.lock().unwrap();
+            ctrl.controller_port = pick_free_loopback_port(29090);
+        }
+
+        let mut settings = state.settings.lock().unwrap().clone();
+        settings.mixed_port = pick_free_loopback_port(27897);
+        settings.direct_app_whitelist_enabled = true;
+        settings.bypass_edge = false;
+        settings.bypass_wechat = false;
+        settings.bypass_qq = false;
+        settings.bypass_workbuddy = true;
+        settings.custom_direct_path_rules = vec![r"C:\Program Files\WorkBuddy".into()];
+
+        state.save_policy_settings(&settings, true).await?;
+        state.apply_app_routes().await?;
+
+        let entry = state.active_mixed_port();
+        assert!(state.mihomo.lock().unwrap().is_alive());
+        let active_proxy = sysproxy::read_system_proxy()?;
+        assert!(active_proxy.enabled);
+        assert_eq!(sysproxy::local_proxy_port(&active_proxy.server), Some(entry));
+        let runtime = std::fs::read_to_string(paths.runtime_yaml_path())?;
+        assert!(runtime.contains("PROCESS-NAME,WorkBuddy.exe,本地宽带"));
+        assert!(runtime.contains("PROCESS-PATH-REGEX,"));
+
+        // 动态核验真实运行中的 mihomo /version 与 /rules 控制面接口
+        let core_ver = state.api_client().get_version().await?;
+        assert!(!core_ver.is_empty());
+        let (ctrl_port, ctrl_secret) = {
+            let ctrl = state.mihomo.lock().unwrap();
+            (ctrl.controller_port, ctrl.secret.clone())
+        };
+        let rules_json: serde_json::Value = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()?
+            .get(format!("http://127.0.0.1:{ctrl_port}/rules"))
+            .header("Authorization", format!("Bearer {ctrl_secret}"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let rules_arr = rules_json["rules"]
+            .as_array()
+            .context("mihomo /rules 返回格式异常")?;
+        let rules_dump = serde_json::to_string(rules_arr)?;
+        assert!(
+            rules_dump.to_lowercase().contains("workbuddy.exe"),
+            "运行中规则未包含 WorkBuddy.exe: {rules_dump}"
+        );
+        assert!(
+            rules_dump.to_lowercase().contains("workbuddy") && rules_dump.contains("ProcessPathRegex"),
+            "运行中规则未包含 ProcessPathRegex: {rules_dump}"
+        );
+
+        // 动态核验运行日志 + 崩溃日志合并导出功能（且不泄露数据库）
+        state.append_log("实机动态验证：已校验 mihomo /version 与 /rules 生效");
+        crate::storage::logs::write_crash_log(
+            &paths.data_dir,
+            "模拟崩溃记录：dynamic verification test",
+        );
+        let export_txt = paths.data_dir.join("live-diagnostic-export.txt");
+        crate::storage::logs::export(&paths.data_dir, &export_txt)?;
+        let exported = std::fs::read_to_string(&export_txt)?;
+        assert!(exported.contains("已校验 mihomo /version 与 /rules 生效"));
+        assert!(exported.contains("===== 崩溃记录 (startup-error.log) ====="));
+        assert!(exported.contains("模拟崩溃记录：dynamic verification test"));
+        assert!(!exported.contains("SQLite format 3"));
+
+        println!(
+            "live check ON: entry={entry}, server={}, mihomo={core_ver}, live_rules={}, export_bytes={}",
+            active_proxy.server,
+            rules_arr.len(),
+            exported.len()
+        );
+
+        // 关闭总开关时即便仍保留 custom_direct_path_rules，也应安全停核并还原宿主机系统代理状态
+        settings.direct_app_whitelist_enabled = false;
+        state.save_policy_settings(&settings, true).await?;
+        assert!(!state.mihomo.lock().unwrap().is_alive());
+        assert!(!sysproxy::loopback_listening(entry));
+
+        let restored = sysproxy::read_system_proxy()?;
+        assert_eq!(restored.enabled, original.enabled);
+        assert_eq!(restored.server, original.server);
+        assert_eq!(sysproxy::connection_flags(None)?, original.flags.unwrap());
+        println!(
+            "live check OFF: enabled={}, server={}",
+            restored.enabled, restored.server
+        );
+
+        drop(restore);
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_dir);
+        Ok(())
     }
 }

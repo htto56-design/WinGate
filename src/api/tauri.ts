@@ -5,6 +5,8 @@ import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 
 import type {
   AppSettings,
+  BackgroundScanReport,
+  BackgroundProcessItem,
   BootstrapPayload,
   ForceTakeoverStatus,
   GatewayMode,
@@ -18,6 +20,8 @@ import type {
   RescueReport,
   SubscriptionItem,
   TelemetrySnapshot,
+  TerminateGroupResult,
+  WidgetsUninstallResult,
 } from "../types";
 
 export function isTauriRuntime(): boolean {
@@ -98,6 +102,29 @@ export const api = {
     invoke<AppSettings>("settings_update", { settings }),
 
   telemetrySnapshot: () => invoke<TelemetrySnapshot>("telemetry_snapshot"),
+
+  backgroundProcessesScan: () =>
+    invoke<BackgroundScanReport>("background_processes_scan"),
+
+  backgroundProcessesTerminate: (processes: BackgroundProcessItem[], exeNames: string[]) =>
+    invoke<TerminateGroupResult>("background_processes_terminate", {
+      identities: processes.map(p => [p.pid, p.startToken]),
+      exeNames,
+    }),
+
+  backgroundGroupSetDirect: (
+    exeNames: string[],
+    pathRules: string[],
+    enabled: boolean
+  ) =>
+    invoke<BootstrapPayload>("background_group_set_direct", {
+      exeNames,
+      pathRules,
+      enabled,
+    }),
+
+  backgroundWidgetsUninstall: () =>
+    invoke<WidgetsUninstallResult>("background_widgets_uninstall"),
 
   onTelemetry: (cb: (snap: TelemetrySnapshot) => void): Promise<UnlistenFn> =>
     listen<TelemetrySnapshot>("wingate://telemetry", (e) => cb(e.payload)),

@@ -130,7 +130,7 @@ export function SettingsPage() {
           <div className="px-5 py-4 flex items-center justify-between gap-4 flex-wrap">
             <div>
               <h3 className="text-[14px] font-medium text-ink">诊断日志</h3>
-              <p className="text-[12px] text-ink-secondary mt-0.5">保存近期运行记录，用来排查断网和代理切换问题。日志可能包含 IP、网卡名称和本机路径。</p>
+              <p className="text-[12px] text-ink-secondary mt-0.5">保存近期运行记录与异常崩溃日志，便于排查断网、分流和闪退问题。日志可能包含 IP、网卡名称和本机路径。</p>
             </div>
             <button type="button" onClick={() => void exportLog()} disabled={exporting || !isTauriRuntime()}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-control border border-hairline text-[13px] font-medium disabled:opacity-50">

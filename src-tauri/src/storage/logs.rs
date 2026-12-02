@@ -9,18 +9,40 @@ use uuid::Uuid;
 
 const CURRENT: &str = "wingate.log";
 const PREVIOUS: &str = "wingate.previous.log";
+const CRASH_LOG: &str = "startup-error.log";
 const MAX_BYTES: u64 = 512 * 1024;
+const MAX_CRASH_BYTES: u64 = 256 * 1024;
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 
-pub fn write_log_line(dir: &Path, message: &str) {
-    let _lock = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+fn append_line_unlocked(path: &Path, message: &str) {
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "[{}] {}", Local::now().format("%Y-%m-%d %H:%M:%S%.3f"), message);
+    }
+}
+
+fn append_rotating_log_unlocked(dir: &Path, message: &str) {
     let path = dir.join(CURRENT);
     if path.metadata().is_ok_and(|m| m.len() >= MAX_BYTES) {
         let _ = fs::rename(&path, dir.join(PREVIOUS));
     }
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(file, "[{}] {}", Local::now().format("%Y-%m-%d %H:%M:%S%.3f"), message);
+    append_line_unlocked(&path, message);
+}
+
+pub fn write_log_line(dir: &Path, message: &str) {
+    let _lock = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    append_rotating_log_unlocked(dir, message);
+}
+
+/// 追加记录致命异常/崩溃日志到 startup-error.log，并同步写入主运行日志 wingate.log 便于统一导出
+pub fn write_crash_log(dir: &Path, message: &str) {
+    let _lock = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = fs::create_dir_all(dir);
+    let crash_path = dir.join(CRASH_LOG);
+    if crash_path.metadata().is_ok_and(|m| m.len() >= MAX_CRASH_BYTES) {
+        let _ = fs::write(&crash_path, b"");
     }
+    append_line_unlocked(&crash_path, message);
+    append_rotating_log_unlocked(dir, message);
 }
 
 pub fn export(dir: &Path, dest: &Path) -> Result<()> {
@@ -35,6 +57,24 @@ pub fn export(dir: &Path, dest: &Path) -> Result<()> {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e).context("打开运行日志失败"),
             }
+        }
+        match fs::File::open(dir.join(CRASH_LOG)) {
+            Ok(mut f) => {
+                let mut crash_bytes = Vec::new();
+                f.read_to_end(&mut crash_bytes).context("读取崩溃日志失败")?;
+                if !crash_bytes.is_empty() {
+                    if !bytes.is_empty() {
+                        if !bytes.ends_with(b"\n") {
+                            bytes.push(b'\n');
+                        }
+                        bytes.push(b'\n');
+                    }
+                    bytes.extend_from_slice("===== 崩溃记录 (startup-error.log) =====\n".as_bytes());
+                    bytes.extend_from_slice(&crash_bytes);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).context("打开崩溃日志失败"),
         }
     }
     anyhow::ensure!(!bytes.is_empty(), "暂时没有可导出的运行日志");
@@ -72,6 +112,31 @@ mod tests {
         assert!(text.ends_with("切换线路\n"));
         assert!(!text.contains("private"));
         assert!(export(&dir, &dir.join(CURRENT)).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn export_includes_crash_log_and_excludes_database() {
+        let dir = std::env::temp_dir().join(format!("wingate-crash-export-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let dest = dir.join("诊断含崩溃.txt");
+        fs::write(dir.join("wingate.db"), "secret-db-token").unwrap();
+
+        // 仅存在崩溃记录时也应支持正常导出
+        write_crash_log(&dir, "WinGate 异常中断: panic step 1");
+        write_crash_log(&dir, "WinGate 异常中断: panic step 2");
+        export(&dir, &dest).unwrap();
+
+        let text = fs::read_to_string(&dest).unwrap();
+        assert!(text.contains("===== 崩溃记录 (startup-error.log) ====="));
+        assert!(text.contains("panic step 1"));
+        assert!(text.contains("panic step 2"));
+        assert!(!text.contains("secret-db-token"));
+
+        let crash_only = fs::read_to_string(dir.join(CRASH_LOG)).unwrap();
+        assert!(crash_only.contains("panic step 1"));
+        assert!(crash_only.contains("panic step 2"));
+
         fs::remove_dir_all(dir).unwrap();
     }
 }

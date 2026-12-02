@@ -4,6 +4,8 @@ import { api, isTauriRuntime } from "../api/tauri";
 import { runWebRtcLeakTest } from "../utils/webrtcCheck";
 import type {
   AppSettings,
+  BackgroundScanReport,
+  BackgroundProcessItem,
   BootstrapPayload,
   ForceTakeoverStatus,
   GatewayMode,
@@ -16,9 +18,11 @@ import type {
   RescueReport,
   SubscriptionItem,
   TelemetrySnapshot,
+  TerminateGroupResult,
   ThemeMode,
   ToastItem,
   WebRtcLeakResult,
+  WidgetsUninstallResult,
 } from "../types";
 
 const defaultSettings: AppSettings = {
@@ -32,11 +36,14 @@ const defaultSettings: AppSettings = {
   bypassWechat: true,
   bypassQq: true,
   bypassEdge: true,
+  bypassWorkbuddy: true,
   customDirectProcesses: [],
+  customDirectPathRules: [],
   pausedDirectProcesses: [],
 };
 
 const defaultGateway: GatewaySnapshot = {
+  recoveryNotice: null,
   directMode: false,
   status: "paused",
   enabled: false,
@@ -58,6 +65,12 @@ const defaultTelemetry: TelemetrySnapshot = {
   upBps: 0,
   proxyBps: 0,
   directBps: 0,
+  proxyDownBps: 0,
+  proxyUpBps: 0,
+  directDownBps: 0,
+  directUpBps: 0,
+  proxyApps: [],
+  directApps: [],
   todayTotalBytes: 0,
   todayDownBytes: 0,
   todayUpBytes: 0,
@@ -125,6 +138,10 @@ interface LoadingFlags {
   inspectingEnv: boolean;
   refreshingPorts: boolean;
   togglingTakeover: boolean;
+  scanningBackground: boolean;
+  terminatingGroupId: string | null;
+  togglingGroupDirectId: string | null;
+  uninstallingWidgets: boolean;
 }
 
 interface AppStoreState {
@@ -146,6 +163,8 @@ interface AppStoreState {
 
   loading: LoadingFlags;
   toasts: ToastItem[];
+  backgroundScan: BackgroundScanReport | null;
+  lastTerminateResult: TerminateGroupResult | null;
 
   setNavTab: (tab: NavTab) => void;
   setInspector: (target: InspectorTarget) => void;
@@ -182,6 +201,20 @@ interface AppStoreState {
     targetProtocol?: string;
   }) => Promise<boolean>;
   dismissCrashBanner: () => Promise<void>;
+  scanBackgroundProcesses: (silent?: boolean) => Promise<void>;
+  terminateBackgroundGroup: (
+    groupId: string,
+    processes: BackgroundProcessItem[],
+    exeNames: string[]
+  ) => Promise<TerminateGroupResult | null>;
+  clearTerminateResult: () => void;
+  setBackgroundGroupDirect: (
+    groupId: string,
+    exeNames: string[],
+    pathRules: string[],
+    enabled: boolean
+  ) => Promise<boolean>;
+  uninstallWindowsWidgets: () => Promise<WidgetsUninstallResult | null>;
   updateSettings: (
     patch: Partial<AppSettings>,
     toastMessage?: string
@@ -219,8 +252,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     inspectingEnv: false,
     refreshingPorts: false,
     togglingTakeover: false,
+    scanningBackground: false,
+    terminatingGroupId: null,
+    togglingGroupDirectId: null,
+    uninstallingWidgets: false,
   },
   toasts: [],
+  backgroundScan: null,
+  lastTerminateResult: null,
 
   setNavTab: (tab) => set({ navTab: tab, inspector: null }),
   setInspector: (target) => set({ inspector: target }),
@@ -246,6 +285,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       ...defaultSettings,
       ...payload.settings,
       customDirectProcesses: payload.settings.customDirectProcesses ?? [],
+      customDirectPathRules: payload.settings.customDirectPathRules ?? [],
     };
     applyThemeToDocument(mergedSettings.theme);
     set({
@@ -645,6 +685,101 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
   },
 
+  scanBackgroundProcesses: async (silent = false) => {
+    if (!isTauriRuntime()) return;
+    if (!silent) {
+      set((s) => ({ loading: { ...s.loading, scanningBackground: true } }));
+    }
+    try {
+      const scan = await api.backgroundProcessesScan();
+      set({ backgroundScan: scan });
+    } catch (err) {
+      if (!silent) {
+        get().pushToast("error", `扫描后台进程失败：${String(err)}`);
+      }
+    } finally {
+      if (!silent) {
+        set((s) => ({ loading: { ...s.loading, scanningBackground: false } }));
+      }
+    }
+  },
+
+  terminateBackgroundGroup: async (groupId, processes, exeNames) => {
+    if (!isTauriRuntime()) return null;
+    set((s) => ({ loading: { ...s.loading, terminatingGroupId: groupId } }));
+    try {
+      const res = await api.backgroundProcessesTerminate(processes, exeNames);
+      set({
+        backgroundScan: res.updatedScan,
+        lastTerminateResult: res,
+      });
+      get().pushToast(res.allExited ? "success" : "warning", res.summary);
+      return res;
+    } catch (err) {
+      get().pushToast("error", `结束进程失败：${String(err)}`);
+      return null;
+    } finally {
+      set((s) => ({ loading: { ...s.loading, terminatingGroupId: null } }));
+    }
+  },
+
+  clearTerminateResult: () => set({ lastTerminateResult: null }),
+
+  setBackgroundGroupDirect: async (groupId, exeNames, pathRules, enabled) => {
+    if (!isTauriRuntime()) return false;
+    set((s) => ({ loading: { ...s.loading, togglingGroupDirectId: groupId } }));
+    try {
+      const data = await api.backgroundGroupSetDirect(
+        exeNames,
+        pathRules,
+        enabled
+      );
+      get().applyBootstrap(data);
+      const refreshed = await api.backgroundProcessesScan();
+      set({ backgroundScan: refreshed });
+      if (enabled && data.gateway.directMode) {
+        get().pushToast(
+          "warning",
+          "已加入本地直连名单，关闭「一键直连」后立即生效"
+        );
+      } else if (enabled && !data.gateway.enabled) {
+        get().pushToast(
+          "warning",
+          "已加入本地直连名单，但未检测到可用代理端口，请先开启代理软件"
+        );
+      } else {
+        get().pushToast(
+          "success",
+          enabled
+            ? "已将该组进程加入本地直连名单"
+            : "已取消该组进程的本地直连规则"
+        );
+      }
+      return true;
+    } catch (err) {
+      get().pushToast("error", String(err));
+      return false;
+    } finally {
+      set((s) => ({ loading: { ...s.loading, togglingGroupDirectId: null } }));
+    }
+  },
+
+  uninstallWindowsWidgets: async () => {
+    if (!isTauriRuntime()) return null;
+    set((s) => ({ loading: { ...s.loading, uninstallingWidgets: true } }));
+    try {
+      const res = await api.backgroundWidgetsUninstall();
+      set({ backgroundScan: res.updatedScan });
+      get().pushToast(res.allClean ? "success" : "warning", res.summary);
+      return res;
+    } catch (err) {
+      get().pushToast("error", `卸载小组件失败：${String(err)}`);
+      return null;
+    } finally {
+      set((s) => ({ loading: { ...s.loading, uninstallingWidgets: false } }));
+    }
+  },
+
   updateSettings: async (patch, toastMessage) => {
     const prev = get().settings;
     const next: AppSettings = { ...prev, ...patch };
@@ -661,6 +796,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           ...defaultSettings,
           ...saved,
           customDirectProcesses: saved.customDirectProcesses ?? [],
+          customDirectPathRules: saved.customDirectPathRules ?? [],
         },
       });
       get().pushToast("success", toastMessage || "设置已保存");

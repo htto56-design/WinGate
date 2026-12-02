@@ -10,6 +10,7 @@ import { CrashRecoveryBanner } from "../components/CrashRecoveryBanner";
 import { SubscriptionModal } from "../components/SubscriptionModal";
 import { ToastHost } from "../components/ToastHost";
 import { DevicesPage } from "../pages/DevicesPage";
+import { BackgroundAppsPage } from "../pages/BackgroundAppsPage";
 import { HomePage } from "../pages/HomePage";
 import { NetworkAuditPage } from "../pages/NetworkAuditPage";
 import { SettingsPage } from "../pages/SettingsPage";
@@ -19,7 +20,7 @@ import { RightInspector } from "./RightInspector";
 import { TopToolbar } from "./TopToolbar";
 
 const views: Record<NavTab, ComponentType> = {
-  home: HomePage, devices: DevicesPage, proxy: ForceTakeoverCard, subscriptions: SubscriptionsPage,
+  home: HomePage, processes: BackgroundAppsPage, devices: DevicesPage, proxy: ForceTakeoverCard, subscriptions: SubscriptionsPage,
   bypass: DirectWhitelistCard, audit: NetworkAuditPage, recovery: RecoveryPage, settings: SettingsPage,
 };
 

@@ -260,7 +260,7 @@ export function DevicesPage() {
         <div className="space-y-4">
           {!telemetry.monitoringLocal ? (
             <div className="hig-group-box p-6 text-center text-[13px] text-ink-secondary">
-              已暂停后台本机流量统计；打开右上角开关即可立即恢复监控。
+              已暂停后台本机流量统计；可在左侧「软件设置」中重新开启流量记录。
             </div>
           ) : (
             <>

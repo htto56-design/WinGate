@@ -9,9 +9,11 @@ use serde::Deserialize;
 use tauri::{AppHandle, Emitter};
 use tokio_tungstenite::connect_async;
 
-use crate::models::{AppRouteCounts, CoreStatus, RecentDomainHit, SpeedSample};
+use crate::models::{AppRouteCounts, RecentDomainHit, RouteAppSummary, SpeedSample};
 use crate::state::AppState;
-use crate::windows::netmon::{ChannelContext, LocalNetMonitor};
+use crate::windows::netmon::{
+    friendly_process_name, is_proxy_relay_daemon, ChannelContext, LocalNetMonitor,
+};
 use crate::windows::sysproxy;
 
 #[derive(Debug, Deserialize)]
@@ -29,6 +31,10 @@ struct CoreStats {
     down_bps: u64,
     proxy_bps: u64,
     direct_bps: u64,
+    proxy_down_bps: u64,
+    proxy_up_bps: u64,
+    direct_down_bps: u64,
+    direct_up_bps: u64,
     connections: usize,
     domain_hits: Vec<RecentDomainHit>,
     app_routes: BTreeMap<String, AppRouteCounts>,
@@ -114,7 +120,7 @@ pub fn spawn_telemetry_worker(app: AppHandle, state: Arc<AppState>) {
     let core_stats = Arc::new(StdMutex::new(CoreStats::default()));
 
     spawn_core_ws_task(state.clone(), core_stats.clone());
-    spawn_core_guard_task(state.clone(), core_stats.clone());
+    spawn_core_guard_task(app.clone(), state.clone(), core_stats.clone());
     spawn_dns_cache_task(state.clone());
 
     let thread_state = state.clone();
@@ -171,10 +177,9 @@ fn spawn_core_ws_task(state: Arc<AppState>, stats: Arc<StdMutex<CoreStats>>) {
 }
 
 /// 通道 1.2：加速核心健康守护 + 连接分流统计（未开启加速时完全休眠）
-fn spawn_core_guard_task(state: Arc<AppState>, stats: Arc<StdMutex<CoreStats>>) {
+fn spawn_core_guard_task(app: AppHandle, state: Arc<AppState>, stats: Arc<StdMutex<CoreStats>>) {
     tauri::async_runtime::spawn(async move {
         let mut prev_conn_bytes: HashMap<String, (u64, u64)> = HashMap::new();
-        let mut consecutive_crashes: u8 = 0;
         let mut next_entry_check = Instant::now();
         loop {
             if state.is_explicit_exit() {
@@ -183,7 +188,6 @@ fn spawn_core_guard_task(state: Arc<AppState>, stats: Arc<StdMutex<CoreStats>>) 
             let enabled = *state.enabled.lock().unwrap();
             if !enabled {
                 prev_conn_bytes.clear();
-                consecutive_crashes = 0;
                 {
                     let mut g = stats.lock().unwrap();
                     *g = CoreStats::default();
@@ -194,20 +198,13 @@ fn spawn_core_guard_task(state: Arc<AppState>, stats: Arc<StdMutex<CoreStats>>) 
 
             let alive = state.mihomo.lock().unwrap().is_alive();
             if !alive {
-                consecutive_crashes = consecutive_crashes.saturating_add(1);
-                if consecutive_crashes <= 3 {
-                    if let Err(e) = state.try_restart_core_locked().await {
-                        state.append_log(&format!("加速核心重启失败: {}", e));
-                    }
-                } else {
-                    *state.status.lock().unwrap() = CoreStatus::Error;
-                    *state.last_error.lock().unwrap() =
-                        Some("核心服务异常中断，请前往「设置」点击一键恢复网络".into());
+                if state.recover_crashed_core(sysproxy::restore_on_stop).await {
+                    crate::refresh_tray_menu(&app, &state);
+                    let _ = app.emit("wingate://state-changed", state.gateway_snapshot());
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
-            consecutive_crashes = 0;
             if Instant::now() >= next_entry_check {
                 let delay = match state.repair_app_entry_if_replaced() {
                     Ok(()) => 10,
@@ -232,24 +229,29 @@ fn spawn_core_guard_task(state: Arc<AppState>, stats: Arc<StdMutex<CoreStats>>) 
                     let conn_count = conns.len();
                     let mut current_map: HashMap<String, (u64, u64)> =
                         HashMap::with_capacity(conns.len());
-                    let mut raw_proxy_delta: u64 = 0;
-                    let mut raw_direct_delta: u64 = 0;
+                    let mut raw_proxy_down: u64 = 0;
+                    let mut raw_proxy_up: u64 = 0;
+                    let mut raw_direct_down: u64 = 0;
+                    let mut raw_direct_up: u64 = 0;
                     let mut hits: Vec<RecentDomainHit> = Vec::new();
 
                     let mut app_routes = BTreeMap::new();
                     for c in conns {
                         record_app_route(&mut app_routes, &c);
                         let prev = prev_conn_bytes.get(&c.id).copied().unwrap_or((0, 0));
-                        let delta = c.upload.saturating_sub(prev.0) + c.download.saturating_sub(prev.1);
+                        let d_up = c.upload.saturating_sub(prev.0);
+                        let d_down = c.download.saturating_sub(prev.1);
                         current_map.insert(c.id.clone(), (c.upload, c.download));
 
                         let is_direct = c.chains.iter().any(|ch| {
                             ch == "本地宽带" || ch.eq_ignore_ascii_case("DIRECT") || ch.eq_ignore_ascii_case("REJECT")
                         });
                         if is_direct {
-                            raw_direct_delta = raw_direct_delta.saturating_add(delta);
+                            raw_direct_up = raw_direct_up.saturating_add(d_up);
+                            raw_direct_down = raw_direct_down.saturating_add(d_down);
                         } else {
-                            raw_proxy_delta = raw_proxy_delta.saturating_add(delta);
+                            raw_proxy_up = raw_proxy_up.saturating_add(d_up);
+                            raw_proxy_down = raw_proxy_down.saturating_add(d_down);
                         }
 
                         let host = c.metadata.host.trim();
@@ -280,16 +282,26 @@ fn spawn_core_guard_task(state: Arc<AppState>, stats: Arc<StdMutex<CoreStats>>) 
                     prev_conn_bytes = current_map;
 
                     let mut g = stats.lock().unwrap();
-                    let total = g.down_bps.saturating_add(g.up_bps);
-                    let raw_sum = raw_proxy_delta.saturating_add(raw_direct_delta);
-                    if total > 0 && raw_sum > 0 {
-                        g.proxy_bps =
-                            ((total as u128 * raw_proxy_delta as u128) / raw_sum as u128) as u64;
-                        g.direct_bps = total.saturating_sub(g.proxy_bps);
+                    let down_sum = raw_proxy_down.saturating_add(raw_direct_down);
+                    if g.down_bps > 0 && down_sum > 0 {
+                        g.proxy_down_bps =
+                            ((g.down_bps as u128 * raw_proxy_down as u128) / down_sum as u128) as u64;
+                        g.direct_down_bps = g.down_bps.saturating_sub(g.proxy_down_bps);
                     } else {
-                        g.proxy_bps = total;
-                        g.direct_bps = 0;
+                        g.proxy_down_bps = g.down_bps;
+                        g.direct_down_bps = 0;
                     }
+                    let up_sum = raw_proxy_up.saturating_add(raw_direct_up);
+                    if g.up_bps > 0 && up_sum > 0 {
+                        g.proxy_up_bps =
+                            ((g.up_bps as u128 * raw_proxy_up as u128) / up_sum as u128) as u64;
+                        g.direct_up_bps = g.up_bps.saturating_sub(g.proxy_up_bps);
+                    } else {
+                        g.proxy_up_bps = g.up_bps;
+                        g.direct_up_bps = 0;
+                    }
+                    g.proxy_bps = g.proxy_down_bps.saturating_add(g.proxy_up_bps);
+                    g.direct_bps = g.direct_down_bps.saturating_add(g.direct_up_bps);
                     g.connections = conn_count;
                     g.domain_hits = hits;
                     g.app_routes = app_routes;
@@ -331,6 +343,7 @@ fn run_sampling_loop(app: AppHandle, state: Arc<AppState>, core_stats: Arc<StdMu
     let mut cached_ext_proxy_port: Option<u16> = None;
     let mut entry_lost = false;
     let mut cached_ext_tun: Option<String> = None;
+    let mut cached_ext_tun_ips: Vec<std::net::Ipv4Addr> = Vec::new();
     let mut was_visible = state.window_visible.load(Ordering::Relaxed);
 
     std::thread::sleep(Duration::from_millis(100));
@@ -362,7 +375,9 @@ fn run_sampling_loop(app: AppHandle, state: Arc<AppState>, core_stats: Arc<StdMu
             cached_ext_proxy_port = system_port.filter(|p| !enabled || *p != mixed_port)
                 .or_else(|| app_entry.map(|(_, upstream)| upstream));
             if tick_counter == 1 || tick_counter % 5 == 0 || just_opened {
-                cached_ext_tun = LocalNetMonitor::detect_conflict_tun_adapter();
+                let (tun_name, tun_ips) = LocalNetMonitor::detect_conflict_tun_ipv4s();
+                cached_ext_tun = tun_name;
+                cached_ext_tun_ips = tun_ips;
             }
         }
 
@@ -372,8 +387,6 @@ fn run_sampling_loop(app: AppHandle, state: Arc<AppState>, core_stats: Arc<StdMu
                 g
             } else {
                 CoreStats {
-                    proxy_bps: g.proxy_bps,
-                    direct_bps: g.direct_bps,
                     connections: g.connections,
                     domain_hits: g.domain_hits,
                     app_routes: g.app_routes,
@@ -389,15 +402,43 @@ fn run_sampling_loop(app: AppHandle, state: Arc<AppState>, core_stats: Arc<StdMu
         let local_sample = if enabled || monitor_local {
             if window_open {
                 let (ext_loc, dom_loc) = state.cached_exit_labels.lock().unwrap().clone();
+                let (direct_apps_set, direct_path_prefixes) = {
+                    let s = state.settings.lock().unwrap().clone();
+                    let apps = s
+                        .active_direct_apps()
+                        .into_iter()
+                        .map(|n| n.to_lowercase())
+                        .collect();
+                    let paths = if s.direct_app_whitelist_enabled {
+                        s.custom_direct_path_rules
+                            .iter()
+                            .map(|p| p.trim().to_lowercase().replace('/', "\\"))
+                            .filter(|p| !p.is_empty())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    (apps, paths)
+                };
+                let wingate_direct_exes_live = core
+                    .app_routes
+                    .iter()
+                    .filter(|(_, rc)| (rc.broadband + rc.direct) > 0 && rc.proxy == 0)
+                    .map(|(k, _)| k.clone())
+                    .collect();
                 let ctx = ChannelContext {
                     wingate_enabled: enabled,
                     wingate_port: mixed_port,
                     wingate_node_name: active_node_name,
                     external_proxy_port: cached_ext_proxy_port,
                     external_tun_adapter: cached_ext_tun.clone(),
+                    external_tun_ips: cached_ext_tun_ips.clone(),
                     external_exit_location: ext_loc,
                     domestic_exit_location: dom_loc,
                     active_adapter_name: String::new(),
+                    direct_apps: direct_apps_set,
+                    direct_path_prefixes,
+                    wingate_direct_exes_live,
                 };
                 let sample = {
                     let geo = match state.offline_geo.read() {
@@ -414,13 +455,17 @@ fn run_sampling_loop(app: AppHandle, state: Arc<AppState>, core_stats: Arc<StdMu
             None
         };
 
-        // 2. 汇总实时速率与本周期新增字节
-        let proxy_bps = core.proxy_bps;
+        // 2. 汇总实时速率与本周期新增字节，严格拆分「走代理」与「走本地直连」
         let (
             down_bps,
             up_bps,
             delta_down_bytes,
             delta_up_bytes,
+            proxy_down_bps,
+            proxy_up_bps,
+            direct_down_bps,
+            direct_up_bps,
+            proxy_bps,
             direct_bps,
             active_connections,
             active_adapter_name,
@@ -429,21 +474,47 @@ fn run_sampling_loop(app: AppHandle, state: Arc<AppState>, core_stats: Arc<StdMu
             channels,
             live_flows,
             open_ports,
+            mut proxy_apps,
+            mut direct_apps,
         ) = if let Some(ls) = local_sample {
             let final_down = if enabled { ls.total_down_bps.max(core.down_bps) } else { ls.total_down_bps };
             let final_up = if enabled { ls.total_up_bps.max(core.up_bps) } else { ls.total_up_bps };
-            let total_all = final_down.saturating_add(final_up);
-            let final_direct = if enabled {
-                total_all.saturating_sub(proxy_bps).max(core.direct_bps)
+
+            let (mut p_down, mut p_up) = if cached_ext_tun.is_some() {
+                let mut pd = ls.ext_tun_down_bps.max(core.proxy_down_bps).min(final_down);
+                let mut pu = ls.ext_tun_up_bps.max(core.proxy_up_bps).min(final_up);
+                if enabled && core.direct_down_bps > 0 && final_down.saturating_sub(pd) < core.direct_down_bps {
+                    pd = final_down.saturating_sub(core.direct_down_bps.min(final_down));
+                }
+                if enabled && core.direct_up_bps > 0 && final_up.saturating_sub(pu) < core.direct_up_bps {
+                    pu = final_up.saturating_sub(core.direct_up_bps.min(final_up));
+                }
+                (pd, pu)
+            } else if enabled {
+                (core.proxy_down_bps.min(final_down), core.proxy_up_bps.min(final_up))
             } else {
-                total_all
+                let ext_chan = ls.channels.iter().find(|c| c.channel_id == "external_proxy");
+                (
+                    ext_chan.map(|c| c.down_bps).unwrap_or(0).min(final_down),
+                    ext_chan.map(|c| c.up_bps).unwrap_or(0).min(final_up),
+                )
             };
+            p_down = p_down.min(final_down);
+            p_up = p_up.min(final_up);
+            let d_down = final_down.saturating_sub(p_down);
+            let d_up = final_up.saturating_sub(p_up);
+
             (
                 final_down,
                 final_up,
                 ls.delta_down_bytes,
                 ls.delta_up_bytes,
-                final_direct,
+                p_down,
+                p_up,
+                d_down,
+                d_up,
+                p_down.saturating_add(p_up),
+                d_down.saturating_add(d_up),
                 ls.active_connections.max(core.connections),
                 ls.active_adapter_name,
                 ls.adapters,
@@ -451,6 +522,8 @@ fn run_sampling_loop(app: AppHandle, state: Arc<AppState>, core_stats: Arc<StdMu
                 ls.channels,
                 ls.live_flows,
                 ls.open_ports,
+                ls.proxy_apps,
+                ls.direct_apps,
             )
         } else {
             (
@@ -458,6 +531,11 @@ fn run_sampling_loop(app: AppHandle, state: Arc<AppState>, core_stats: Arc<StdMu
                 core.up_bps,
                 core.down_bps.saturating_mul(2),
                 core.up_bps.saturating_mul(2),
+                core.proxy_down_bps,
+                core.proxy_up_bps,
+                core.direct_down_bps,
+                core.direct_up_bps,
+                core.proxy_bps,
                 core.direct_bps,
                 core.connections,
                 String::new(),
@@ -466,8 +544,44 @@ fn run_sampling_loop(app: AppHandle, state: Arc<AppState>, core_stats: Arc<StdMu
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
+                Vec::new(),
+                Vec::new(),
             )
         };
+
+        // 补充 WinGate 虚拟网卡模式下仅在 mihomo /connections 中可见的软件记录
+        if window_open && enabled && now - core.routes_checked <= 5 {
+            for (exe_lower, rc) in &core.app_routes {
+                if is_proxy_relay_daemon(exe_lower) {
+                    continue;
+                }
+                let direct_cnt = rc.broadband + rc.direct;
+                if direct_cnt > 0 && !direct_apps.iter().any(|a| a.name.eq_ignore_ascii_case(exe_lower)) {
+                    direct_apps.push(RouteAppSummary {
+                        name: exe_lower.clone(),
+                        display_name: friendly_process_name(exe_lower),
+                        down_bps: 0,
+                        up_bps: 0,
+                        connections: direct_cnt,
+                        via_label: if active_adapter_name.is_empty() {
+                            "本地宽带".into()
+                        } else {
+                            format!("本地宽带 {}", active_adapter_name)
+                        },
+                    });
+                }
+                if rc.proxy > 0 && !proxy_apps.iter().any(|a| a.name.eq_ignore_ascii_case(exe_lower)) {
+                    proxy_apps.push(RouteAppSummary {
+                        name: exe_lower.clone(),
+                        display_name: friendly_process_name(exe_lower),
+                        down_bps: 0,
+                        up_bps: 0,
+                        connections: rc.proxy,
+                        via_label: "代理线路".into(),
+                    });
+                }
+            }
+        }
 
         if tick_counter <= 2 {
             state.append_log(&format!(
@@ -505,6 +619,10 @@ fn run_sampling_loop(app: AppHandle, state: Arc<AppState>, core_stats: Arc<StdMu
             tel.up_bps = up_bps;
             tel.proxy_bps = proxy_bps;
             tel.direct_bps = direct_bps;
+            tel.proxy_down_bps = proxy_down_bps;
+            tel.proxy_up_bps = proxy_up_bps;
+            tel.direct_down_bps = direct_down_bps;
+            tel.direct_up_bps = direct_up_bps;
             if !active_adapter_name.is_empty() {
                 tel.active_adapter_name = active_adapter_name;
             }
@@ -517,14 +635,20 @@ fn run_sampling_loop(app: AppHandle, state: Arc<AppState>, core_stats: Arc<StdMu
                 tel.active_connections = active_connections;
                 tel.top_processes = top_processes;
                 tel.channels = channels;
+                tel.proxy_apps = proxy_apps;
+                tel.direct_apps = direct_apps;
                 let mut routes = if now - core.routes_checked <= 5 { core.app_routes.clone() } else { BTreeMap::new() };
                 if enabled || monitor_local {
                     for (name, count) in &monitor.external_app_connections {
                         routes.entry(name.clone()).or_default().proxy += count;
                     }
+                    for (name, count) in &monitor.external_tun_app_connections {
+                        routes.entry(name.clone()).or_default().bypassed_by_tun += count;
+                    }
                 }
                 tel.app_routes = routes;
                 tel.app_entry_lost = entry_lost;
+                tel.conflict_tun_name = cached_ext_tun.clone();
                 tel.live_flows = live_flows;
                 tel.open_ports = open_ports;
             }

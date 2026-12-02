@@ -7,13 +7,14 @@ use uuid::Uuid;
 use crate::config::parser::{fetch_or_parse_subscription_input, fetch_subscription_url};
 use crate::config::synthesizer::sanitize_domain;
 use crate::models::{
-    AppSettings, BootstrapPayload, ForceTakeoverStatus, GatewayMode, GatewaySnapshot,
-    HealthCheckReport, IpGeoInfo, NetworkEnvironmentReport, OpenPortInfo, PersonalRule,
-    ProxyOverview, RescueReport, SubscriptionItem,
+    AppSettings, BackgroundScanReport, BootstrapPayload, ForceTakeoverStatus, GatewayMode,
+    GatewaySnapshot, HealthCheckReport, IpGeoInfo, NetworkEnvironmentReport, OpenPortInfo,
+    PersonalRule, ProxyOverview, RescueReport, SubscriptionItem, TerminateGroupResult,
+    WidgetsUninstallResult,
 };
 use crate::refresh_tray_menu;
 use crate::state::AppState;
-use crate::windows::{autostart, netmon::LocalNetMonitor, rescue, security};
+use crate::windows::{autostart, netmon::LocalNetMonitor, procman, rescue, security};
 
 fn map_err(err: anyhow::Error) -> String {
     err.to_string()
@@ -635,6 +636,16 @@ pub async fn settings_update(
     }
     settings.custom_direct_processes = cleaned_custom;
 
+    let mut cleaned_paths = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
+    for raw in &settings.custom_direct_path_rules {
+        let clean = crate::config::synthesizer::sanitize_path_rule(raw);
+        if !clean.is_empty() && seen_paths.insert(clean.to_lowercase()) {
+            cleaned_paths.push(clean);
+        }
+    }
+    settings.custom_direct_path_rules = cleaned_paths;
+
     if settings.auto_start != prev.auto_start {
         let target_auto = settings.auto_start;
         tokio::task::spawn_blocking(move || autostart::set_auto_start(target_auto))
@@ -648,7 +659,9 @@ pub async fn settings_update(
         || settings.bypass_wechat != prev.bypass_wechat
         || settings.bypass_edge != prev.bypass_edge
         || settings.bypass_qq != prev.bypass_qq
-        || settings.custom_direct_processes != prev.custom_direct_processes;
+        || settings.bypass_workbuddy != prev.bypass_workbuddy
+        || settings.custom_direct_processes != prev.custom_direct_processes
+        || settings.custom_direct_path_rules != prev.custom_direct_path_rules;
 
     let was_enabled = *state.enabled.lock().unwrap();
     if let Err(err) = state.save_policy_settings(&settings, need_reload).await {
@@ -663,4 +676,75 @@ pub async fn settings_update(
         let _ = app.emit("wingate://state-changed", state.gateway_snapshot());
     }
     Ok(settings)
+}
+
+/// 实时扫描本机全部后台软件、延伸服务（如 WPS/办公助手/小组件）与内存占用
+#[tauri::command]
+pub async fn background_processes_scan(
+    state: State<'_, Arc<AppState>>,
+) -> Result<BackgroundScanReport, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let (apps, paths) = st.current_direct_apps_and_paths();
+        let tel = st.telemetry.lock().unwrap().clone();
+        procman::scan_background_processes(&apps, &paths, &tel)
+    })
+    .await
+    .map_err(|_| "扫描后台进程失败".to_string())
+}
+
+/// 一键安全退出指定进程组并执行两轮动态复检（严禁误杀系统核心、WinGate 及代理核心）
+#[tauri::command]
+pub async fn background_processes_terminate(
+    state: State<'_, Arc<AppState>>,
+    identities: Vec<(u32, String)>,
+    exe_names: Vec<String>,
+) -> Result<TerminateGroupResult, String> {
+    let st = state.inner().clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let (apps, paths) = st.current_direct_apps_and_paths();
+        let tel = st.telemetry.lock().unwrap().clone();
+        let res = procman::terminate_processes_and_verify(identities, exe_names, &apps, &paths, &tel);
+        st.append_log(&format!("后台管理退出复检：{}", res.summary));
+        res
+    })
+    .await
+    .map_err(|_| "退出进程执行失败".to_string())?;
+    Ok(result)
+}
+
+/// 整组一键切换是否走本地宽带网络（自动覆盖主程序、子进程与衍生目录并实时重载）
+#[tauri::command]
+pub async fn background_group_set_direct(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    exe_names: Vec<String>,
+    path_rules: Vec<String>,
+    enabled: bool,
+) -> Result<BootstrapPayload, String> {
+    use tauri::Emitter;
+    state
+        .set_background_group_direct(exe_names, path_rules, enabled)
+        .await
+        .map_err(map_err)?;
+    refresh_tray_menu(&app, &state);
+    let _ = app.emit("wingate://state-changed", state.gateway_snapshot());
+    state.bootstrap_payload().map_err(map_err)
+}
+
+/// 一键彻底卸载微软小组件（Windows Web Experience Pack 等）并返回更新后的扫描报告
+#[tauri::command]
+pub async fn background_widgets_uninstall(
+    state: State<'_, Arc<AppState>>,
+) -> Result<WidgetsUninstallResult, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let (apps, paths) = st.current_direct_apps_and_paths();
+        let tel = st.telemetry.lock().unwrap().clone();
+        let res = procman::uninstall_windows_widgets(&apps, &paths, &tel);
+        st.append_log(&format!("卸载微软小组件：{}", res.summary));
+        res
+    })
+    .await
+    .map_err(|_| "卸载微软小组件执行失败".to_string())
 }

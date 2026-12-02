@@ -108,10 +108,10 @@
 }
 
 .app-rail { width: 186px; flex: none; display: flex; flex-direction: column; background: var(--bg-surface); border-right: 1px solid var(--border-hairline); }
-.app-rail nav { flex: 1; overflow-y: auto; padding: 23px 12px 14px; }
-.rail-group + .rail-group { margin-top: 19px; }
-.rail-group p { margin: 0 0 6px 13px; color: var(--text-secondary); font-size: 11px; font-weight: 600; letter-spacing: .08em; }
-.rail-group button { width: 100%; display: flex; align-items: center; gap: 12px; border-radius: 9px; padding: 9px 13px; margin: 2px 0; color: var(--text-secondary); text-align: left; font-size: 14px; }
+.app-rail nav { flex: 1; overflow-y: auto; padding: 18px 12px 12px; }
+.rail-group + .rail-group { margin-top: 14px; }
+.rail-group p { margin: 0 0 5px 13px; color: var(--text-secondary); font-size: 11px; font-weight: 600; letter-spacing: .08em; }
+.rail-group button { width: 100%; display: flex; align-items: center; gap: 11px; border-radius: 9px; padding: 8px 13px; margin: 1.5px 0; color: var(--text-secondary); text-align: left; font-size: 13.5px; transition: background-color 0.15s ease, color 0.15s ease; }
 .rail-group button:hover { background: var(--bg-surface-hover); color: var(--text-primary); }
 .rail-group button[aria-current="page"] { background: var(--accent-soft); color: #086556; font-weight: 650; box-shadow: inset 3px 0 #11816e; }
 [data-theme="dark"] .rail-group button[aria-current="page"] { color: #a0edda; }

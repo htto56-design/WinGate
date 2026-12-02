@@ -9,36 +9,38 @@ use crate::windows::geo::{country_code_to_flag, country_code_to_zh, OfflineGeoRe
 use crate::windows::netmon::LocalNetMonitor;
 use crate::windows::sysproxy;
 
-/// 从系统代理字符串（如 "127.0.0.1:10808"）提取本地代理端口号
-pub fn parse_proxy_port(server: &str) -> Option<u16> {
-    let trimmed = server.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    for segment in trimmed.split(';') {
-        let part = segment.trim();
-        let host_port = match part.split_once('=') {
-            Some((_, v)) => v.trim(),
-            None => part,
+/// All exit probes below use HTTPS. In WinINet's per-protocol form the
+/// left side selects the destination protocol, not the proxy transport.
+fn https_probe_proxy(server: &str) -> Option<String> {
+    let mut socks = None;
+    for entry in server.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let endpoint = |value: &str, scheme: &str| {
+            if value.contains("://") { value.to_owned() } else { format!("{scheme}://{value}") }
         };
-        let stripped = host_port
-            .strip_prefix("http://")
-            .or_else(|| host_port.strip_prefix("https://"))
-            .or_else(|| host_port.strip_prefix("socks5://"))
-            .unwrap_or(host_port);
-        if let Some((_, p)) = stripped.rsplit_once(':') {
-            if let Ok(port) = p.parse::<u16>() {
-                return Some(port);
-            }
+        match entry.split_once('=') {
+            Some((key, value)) if key.trim().eq_ignore_ascii_case("https") =>
+                return Some(endpoint(value.trim(), "http")),
+            Some((key, value)) if key.trim().eq_ignore_ascii_case("socks") =>
+                socks = Some(endpoint(value.trim(), "socks4")),
+            None => return Some(endpoint(entry, "http")),
+            _ => {}
         }
     }
-    None
+    socks
+}
+
+fn local_probe_port(proxy: &str) -> Option<u16> {
+    let url = url::Url::parse(proxy).ok()?;
+    let local = match url.host()? {
+        url::Host::Domain(name) => name.eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+    };
+    if local { url.port_or_known_default() } else { None }
 }
 
 fn build_effective_proxy_url(
-    gateway_running: bool,
-    mixed_port: u16,
-    proxy_owner: Option<&str>,
+    gateway_running: bool, mixed_port: u16, system_proxy: Option<&str>, proxy_owner: Option<&str>,
 ) -> (Option<String>, String) {
     if gateway_running {
         return (
@@ -47,25 +49,12 @@ fn build_effective_proxy_url(
         );
     }
 
-    if let Ok(sp) = sysproxy::read_system_proxy() {
-        if sp.enabled && !sp.server.trim().is_empty() {
-            let url = if sp.server.contains("://") {
-                sp.server.trim().to_string()
-            } else if let Some(port) = parse_proxy_port(&sp.server) {
-                format!("http://127.0.0.1:{}", port)
-            } else {
-                format!("http://{}", sp.server.trim())
-            };
-            let label = match proxy_owner {
-                Some(owner) => format!(
-                    "当前系统正经由 {}（{}）代理上网",
-                    owner,
-                    sp.server.trim()
-                ),
-                None => format!("当前系统正经由其他代理软件上网（{}）", sp.server.trim()),
-            };
-            return (Some(url), label);
+    if let Some(server) = system_proxy {
+        if let Some(url) = https_probe_proxy(server) {
+            let owner = proxy_owner.unwrap_or("系统代理");
+            return (Some(url), format!("HTTPS 检测使用{}（{}）", owner, server));
         }
+        return (None, "当前手动代理仅用于其他协议，HTTPS 检测使用系统直连线路".into());
     }
 
     if let Some(tun_name) = LocalNetMonitor::detect_conflict_tun_adapter() {
@@ -96,7 +85,8 @@ pub async fn inspect_network_environment(
 
     let detected_proxy_process = detected_system_proxy
         .as_deref()
-        .and_then(parse_proxy_port)
+        .and_then(https_probe_proxy)
+        .as_deref().and_then(local_probe_port)
         .and_then(|port| {
             open_ports
                 .iter()
@@ -105,7 +95,7 @@ pub async fn inspect_network_environment(
         });
 
     let (effective_proxy_url, route_mode_summary) =
-        build_effective_proxy_url(gateway_running, mixed_port, detected_proxy_process.as_deref());
+        build_effective_proxy_url(gateway_running, mixed_port, detected_system_proxy.as_deref(), detected_proxy_process.as_deref());
 
     let direct_client = reqwest::Client::builder()
         .no_proxy()
@@ -124,12 +114,11 @@ pub async fn inspect_network_environment(
                     .user_agent("WinGate-EnvCheck/1.0")
                     .build()
                     .ok()
-            })
-            .unwrap_or_else(|| direct_client.clone()),
-        None => direct_client.clone(),
+            }),
+        None => Some(direct_client.clone()),
     };
 
-    let (domestic_ip, effective_ip, cf_trace, dns_raw) = tokio::join!(
+    let (domestic_ip, (effective_ip, cf_trace, dns_raw)) = tokio::join!(
         async {
             let Some(ip) = LocalNetMonitor::physical_ipv4() else {
                 return IpGeoInfo { detail: "未找到已连接的本地 IPv4 宽带网卡".into(), ..Default::default() };
@@ -143,9 +132,13 @@ pub async fn inspect_network_environment(
                 Err(err) => IpGeoInfo { detail: format!("绑定宽带网卡失败：{err}"), ..Default::default() },
             }
         },
-        fetch_effective_geo_ip(&effective_client),
-        fetch_cloudflare_trace(&effective_client),
-        async { if ip_only { None } else { fetch_dns_exit(&effective_client).await } },
+        async {
+            let Some(client) = effective_client.as_ref() else {
+                return (IpGeoInfo { detail: "无法使用配置的代理检测出口".into(), ..Default::default() }, (None, None), None);
+            };
+            tokio::join!(fetch_effective_geo_ip(client), fetch_cloudflare_trace(client),
+                async { if ip_only { None } else { fetch_dns_exit(client).await } })
+        },
     );
 
     let (cloudflare_ip, cloudflare_country) = cf_trace;
@@ -200,7 +193,8 @@ pub async fn lookup_ips_geo(
     mixed_port: u16,
     offline_geo: std::sync::Arc<std::sync::RwLock<OfflineGeoReader>>,
 ) -> Vec<IpGeoInfo> {
-    let (effective_proxy_url, _) = build_effective_proxy_url(gateway_running, mixed_port, None);
+    let system = sysproxy::read_system_proxy().ok().filter(|s| s.enabled && !s.server.is_empty());
+    let (effective_proxy_url, _) = build_effective_proxy_url(gateway_running, mixed_port, system.as_ref().map(|s| s.server.as_str()), None);
 
     let direct_client = reqwest::Client::builder()
         .no_proxy()
@@ -623,12 +617,18 @@ mod tests {
 
     #[test]
     fn test_parse_proxy_port_and_flags() {
-        assert_eq!(parse_proxy_port("127.0.0.1:10808"), Some(10808));
-        assert_eq!(
-            parse_proxy_port("http=127.0.0.1:7897;https=127.0.0.1:7897"),
-            Some(7897)
-        );
-        assert_eq!(parse_proxy_port(""), None);
+        for (server, expected) in [
+            ("127.0.0.1:10808", Some("http://127.0.0.1:10808")),
+            ("192.0.2.20:8080", Some("http://192.0.2.20:8080")),
+            ("http=one:8000;https=two:8443", Some("http://two:8443")),
+            ("HTTPS=https://[2001:db8::1]:443;http=other:80", Some("https://[2001:db8::1]:443")),
+            ("socks=socks5://proxy.lan:1080", Some("socks5://proxy.lan:1080")),
+            ("http=only:80", None), ("", None),
+        ] {
+            assert_eq!(https_probe_proxy(server).as_deref(), expected);
+        }
+        assert_eq!(local_probe_port("http://127.0.0.1:8080"), Some(8080));
+        assert_eq!(local_probe_port("http://192.0.2.20:8080"), None);
         assert_eq!(country_code_to_flag("JP"), "🇯🇵");
         assert_eq!(country_code_to_flag("US"), "🇺🇸");
         assert_eq!(country_code_to_flag("CN"), "🇨🇳");

@@ -7,9 +7,10 @@ import { DirectWhitelistCard } from "../components/DirectWhitelistCard";
 import { NetworkAuditPage } from "./NetworkAuditPage";
 import { MetricStrip } from "../components/MetricStrip";
 import { SpeedChart } from "../components/SpeedChart";
+import { TrafficSplitBoard } from "../components/TrafficSplitBoard";
 import { useAppStore } from "../stores/useAppStore";
 
-/** 独立订阅实时网速与曲线，避免遥测刷新带动上方开关与输入框重渲染 */
+/** 独立订阅实时网速、代理/直连分流看板与曲线，避免遥测刷新带动上方开关重渲染 */
 function HomeSpeedSection() {
   const telemetry = useAppStore((s) => s.telemetry);
   const gatewayEnabled = useAppStore((s) => s.gateway.enabled);
@@ -27,6 +28,18 @@ function HomeSpeedSection() {
         monitoringLocal={telemetry.monitoringLocal}
       />
 
+      <TrafficSplitBoard
+        proxyBps={telemetry.proxyBps}
+        directBps={telemetry.directBps}
+        proxyDownBps={telemetry.proxyDownBps}
+        proxyUpBps={telemetry.proxyUpBps}
+        directDownBps={telemetry.directDownBps}
+        directUpBps={telemetry.directUpBps}
+        proxyApps={telemetry.proxyApps}
+        directApps={telemetry.directApps}
+        activeAdapterName={telemetry.activeAdapterName}
+      />
+
       <SpeedChart
         history={telemetry.history}
         gatewayEnabled={gatewayEnabled}
@@ -41,6 +54,7 @@ function HomeSpeedSection() {
 
 export function HomePage() {
   const status = useAppStore((s) => s.gateway.status);
+  const recoveryNotice = useAppStore(s => s.gateway.recoveryNotice);
   const enabled = useAppStore((s) => s.gateway.enabled);
   const takeover = useAppStore((s) => s.forceTakeover.enabled);
   const loading = useAppStore((s) => s.loading.bootstrapping);
@@ -55,6 +69,7 @@ export function HomePage() {
       <section className="route-hero">
         <div className="route-copy"><span className="route-label"><Route size={14} /> 当前上网方式</span>
           <h2>{label}</h2>
+          {recoveryNotice && <p role="status" className="mt-2 text-sm">{recoveryNotice}</p>}
         </div>
         <div className="route-map" aria-hidden="true">
           <span><Laptop size={24} />电脑</span><i />

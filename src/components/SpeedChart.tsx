@@ -49,11 +49,8 @@ function buildSmoothPath(points: Array<{ x: number; y: number }>): string {
 
 export function SpeedChart({
   history,
-  gatewayEnabled,
   proxyBps,
   directBps,
-  downBps,
-  upBps,
 }: SpeedChartProps) {
   const { primaryLine, primaryArea, secondaryLine, secondaryArea, peakSpeed } =
     useMemo(() => {
@@ -65,11 +62,9 @@ export function SpeedChart({
               { timestamp: 1, proxyBps: 0, directBps: 0, downBps: 0, upBps: 0 },
             ];
 
-      // 加速开启时对比「加速流量 vs 其他/直连流量」；加速关闭时直接展示本机「实时下载 vs 实时上传」
-      const getPrimary = (s: SpeedSample) =>
-        gatewayEnabled ? s.proxyBps : s.downBps;
-      const getSecondary = (s: SpeedSample) =>
-        gatewayEnabled ? s.directBps : s.upBps;
+      // 始终清晰对比「走代理流量（蓝）」与「走本地直连流量（绿）」，不再把两条通道混在一起
+      const getPrimary = (s: SpeedSample) => s.proxyBps;
+      const getSecondary = (s: SpeedSample) => s.directBps;
 
       const maxRaw = samples.reduce(
         (acc, s) => Math.max(acc, getPrimary(s), getSecondary(s)),
@@ -101,24 +96,22 @@ export function SpeedChart({
         secondaryArea: `${sLine} L ${CHART_WIDTH} ${base} L 0 ${base} Z`,
         peakSpeed: maxRaw,
       };
-    }, [history, gatewayEnabled]);
+    }, [history]);
 
-  const primaryLabel = gatewayEnabled ? "代理流量" : "本机下载";
-  const secondaryLabel = gatewayEnabled ? "其他/直连流量" : "本机上传";
-  const primaryValue = gatewayEnabled ? proxyBps : downBps;
-  const secondaryValue = gatewayEnabled ? directBps : upBps;
+  const primaryLabel = "走代理流量";
+  const secondaryLabel = "走本地直连";
+  const primaryValue = proxyBps;
+  const secondaryValue = directBps;
 
   return (
     <div className="hig-card p-4">
-      <div className="flex items-center justify-between mb-2.5">
+      <div className="flex items-center justify-between mb-2.5 flex-wrap gap-2">
         <div>
           <h2 className="text-[15px] font-semibold text-ink">
-            最近网速
+            代理与本地直连速率曲线
           </h2>
           <p className="text-[12px] text-ink-secondary mt-0.5">
-            {gatewayEnabled
-              ? "对比代理和直接联网的流量"
-              : "曲线越高，对应时段使用的流量越多"}
+            蓝色代表经过代理的流量，绿色代表直接走本机宽带的流量
           </p>
         </div>
         <div className="flex items-center gap-5 text-[12px]">
@@ -130,7 +123,7 @@ export function SpeedChart({
             </span>
           </div>
           <div className="flex items-center gap-2">
-            <span className="w-2.5 h-2.5 rounded-full bg-ink-secondary/45" />
+            <span className="w-2.5 h-2.5 rounded-full bg-[var(--status-green)]" />
             <span className="text-ink-secondary">{secondaryLabel}</span>
             <span className="font-medium text-ink tabular-nums">
               {formatSpeed(secondaryValue)}
@@ -144,7 +137,7 @@ export function SpeedChart({
           viewBox={`0 0 ${CHART_WIDTH} ${CHART_HEIGHT}`}
           preserveAspectRatio="none"
           className="w-full h-full block"
-          aria-label="最近 60 秒实时网速趋势图"
+          aria-label="最近 60 秒代理与本地直连网速对比图"
         >
           <defs>
             <linearGradient id="wingatePrimaryFill" x1="0" y1="0" x2="0" y2="1">
@@ -160,12 +153,12 @@ export function SpeedChart({
             >
               <stop
                 offset="0%"
-                stopColor="var(--text-secondary)"
-                stopOpacity="0.16"
+                stopColor="var(--status-green)"
+                stopOpacity="0.20"
               />
               <stop
                 offset="100%"
-                stopColor="var(--text-secondary)"
+                stopColor="var(--status-green)"
                 stopOpacity="0.01"
               />
             </linearGradient>
@@ -175,9 +168,8 @@ export function SpeedChart({
           <path
             d={secondaryLine}
             fill="none"
-            stroke="var(--text-secondary)"
-            strokeOpacity="0.55"
-            strokeWidth="1.75"
+            stroke="var(--status-green)"
+            strokeWidth="1.85"
             strokeLinecap="round"
             vectorEffect="non-scaling-stroke"
           />

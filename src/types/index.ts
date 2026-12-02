@@ -1,7 +1,7 @@
 export type GatewayMode = "smart" | "global" | "direct";
 export type CoreStatus = "running" | "paused" | "starting" | "error";
 export type ThemeMode = "system" | "light" | "dark";
-export type NavTab = "home" | "devices" | "proxy" | "subscriptions" | "bypass" | "audit" | "recovery" | "settings";
+export type NavTab = "home" | "processes" | "devices" | "proxy" | "subscriptions" | "bypass" | "audit" | "recovery" | "settings";
 
 export interface AppSettings {
   autoStart: boolean;
@@ -14,7 +14,9 @@ export interface AppSettings {
   bypassWechat: boolean;
   bypassQq: boolean;
   bypassEdge: boolean;
+  bypassWorkbuddy: boolean;
   customDirectProcesses: string[];
+  customDirectPathRules: string[];
   pausedDirectProcesses: string[];
 }
 
@@ -219,13 +221,29 @@ export interface WebRtcLeakResult {
   mdnsProtected: boolean;
 }
 
+export interface RouteAppSummary {
+  name: string;
+  displayName: string;
+  downBps: number;
+  upBps: number;
+  connections: number;
+  viaLabel: string;
+}
+
 export interface TelemetrySnapshot {
-  appRoutes: Record<string, { broadband: number; direct: number; proxy: number }>;
+  appRoutes: Record<string, { broadband: number; direct: number; proxy: number; bypassedByTun?: number }>;
   appEntryLost: boolean;
+  conflictTunName?: string | null;
   downBps: number;
   upBps: number;
   proxyBps: number;
   directBps: number;
+  proxyDownBps: number;
+  proxyUpBps: number;
+  directDownBps: number;
+  directUpBps: number;
+  proxyApps: RouteAppSummary[];
+  directApps: RouteAppSummary[];
   todayTotalBytes: number;
   todayDownBytes: number;
   todayUpBytes: number;
@@ -243,6 +261,7 @@ export interface TelemetrySnapshot {
 }
 
 export interface GatewaySnapshot {
+  recoveryNotice: string | null;
   directMode: boolean;
   status: CoreStatus;
   enabled: boolean;
@@ -324,4 +343,71 @@ export interface ToastItem {
   id: string;
   tone: "info" | "success" | "warning" | "error";
   message: string;
+}
+
+export interface BackgroundProcessItem {
+  startToken: string;
+  pid: number;
+  parentPid: number;
+  name: string;
+  displayName: string;
+  exePath: string;
+  memoryBytes: number;
+  hasWindow: boolean;
+  downBps: number;
+  upBps: number;
+  activeConnections: number;
+  directRouted: boolean;
+}
+
+export interface BackgroundProcessGroup {
+  groupId: string;
+  title: string;
+  reason: string;
+  importance: "unimportant" | "normal" | "protected" | string;
+  canTerminate: boolean;
+  hasVisibleWindow: boolean;
+  processCount: number;
+  totalMemoryBytes: number;
+  downBps: number;
+  upBps: number;
+  activeConnections: number;
+  exeNames: string[];
+  pathRules: string[];
+  pids: number[];
+  directEnabled: boolean;
+  directPartial: boolean;
+  routeBroadband: number;
+  routeDirect: number;
+  routeProxy: number;
+  routeBypassedByTun: number;
+  processes: BackgroundProcessItem[];
+}
+
+export interface BackgroundScanReport {
+  scannedAt: number;
+  totalProcessCount: number;
+  unimportantGroupCount: number;
+  unimportantProcessCount: number;
+  unimportantMemoryBytes: number;
+  groups: BackgroundProcessGroup[];
+}
+
+export interface TerminateGroupResult {
+  requestedCount: number;
+  terminatedCount: number;
+  skippedProtectedCount: number;
+  remainingPids: number[];
+  remainingNames: string[];
+  allExited: boolean;
+  summary: string;
+  updatedScan: BackgroundScanReport;
+}
+
+export interface WidgetsUninstallResult {
+  removedPackages: string[];
+  terminatedCount: number;
+  allClean: boolean;
+  summary: string;
+  updatedScan: BackgroundScanReport;
 }

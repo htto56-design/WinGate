@@ -102,9 +102,15 @@ pub struct AppSettings {
     pub bypass_qq: bool,
     #[serde(default = "default_true")]
     pub bypass_edge: bool,
-    /// 用户额外自定义的本地直连程序文件名列表（如 baidunetdisk.exe）
+    /// WorkBuddy 直连白名单（含主程序、沙盒及专属运行目录）
+    #[serde(default = "default_true")]
+    pub bypass_workbuddy: bool,
+    /// 后台管理开启的额外本地直连程序文件名列表
     #[serde(default)]
     pub custom_direct_processes: Vec<String>,
+    /// 用户/后台管理开启的目录路径直连规则（用于连带放行衍生子进程，如 .workbuddy 目录）
+    #[serde(default)]
+    pub custom_direct_path_rules: Vec<String>,
     #[serde(default)]
     pub paused_direct_processes: Vec<String>,
 }
@@ -130,7 +136,9 @@ impl Default for AppSettings {
             bypass_wechat: true,
             bypass_qq: true,
             bypass_edge: true,
+            bypass_workbuddy: true,
             custom_direct_processes: Vec::new(),
+            custom_direct_path_rules: Vec::new(),
             paused_direct_processes: Vec::new(),
         }
     }
@@ -375,16 +383,43 @@ pub struct NetworkEnvironmentReport {
     pub high_risk_port_count: usize,
 }
 
+/// 首页实时分流看板单项软件摘要（明确区分走代理 vs 走本地直连）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteAppSummary {
+    pub name: String,
+    pub display_name: String,
+    pub down_bps: u64,
+    pub up_bps: u64,
+    pub connections: usize,
+    pub via_label: String,
+}
+
 /// 实时遥测快照
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TelemetrySnapshot {
     pub app_routes: std::collections::BTreeMap<String, AppRouteCounts>,
     pub app_entry_lost: bool,
+    /// 检测到的外部虚拟接管网卡名称（如 singbox_tun），用于在软件直连检测时如实提示用户
+    #[serde(default)]
+    pub conflict_tun_name: Option<String>,
     pub down_bps: u64,
     pub up_bps: u64,
     pub proxy_bps: u64,
     pub direct_bps: u64,
+    #[serde(default)]
+    pub proxy_down_bps: u64,
+    #[serde(default)]
+    pub proxy_up_bps: u64,
+    #[serde(default)]
+    pub direct_down_bps: u64,
+    #[serde(default)]
+    pub direct_up_bps: u64,
+    #[serde(default)]
+    pub proxy_apps: Vec<RouteAppSummary>,
+    #[serde(default)]
+    pub direct_apps: Vec<RouteAppSummary>,
     pub today_total_bytes: u64,
     pub today_down_bytes: u64,
     pub today_up_bytes: u64,
@@ -407,12 +442,98 @@ pub struct AppRouteCounts {
     pub broadband: usize,
     pub direct: usize,
     pub proxy: usize,
+    #[serde(default)]
+    pub bypassed_by_tun: usize,
+}
+
+/// 单个后台进程实时详情
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundProcessItem {
+    pub start_token: String,
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub name: String,
+    pub display_name: String,
+    pub exe_path: String,
+    pub memory_bytes: u64,
+    pub has_window: bool,
+    pub down_bps: u64,
+    pub up_bps: u64,
+    pub active_connections: usize,
+    pub direct_routed: bool,
+}
+
+/// 智能聚合后的后台软件/服务家族分组
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundProcessGroup {
+    pub group_id: String,
+    pub title: String,
+    pub reason: String,
+    /// "unimportant"（可放心清理/不重要延伸后台） | "normal"（日常使用中软件） | "protected"（系统与代理核心）
+    pub importance: String,
+    pub can_terminate: bool,
+    pub has_visible_window: bool,
+    pub process_count: usize,
+    pub total_memory_bytes: u64,
+    pub down_bps: u64,
+    pub up_bps: u64,
+    pub active_connections: usize,
+    pub exe_names: Vec<String>,
+    pub path_rules: Vec<String>,
+    pub pids: Vec<u32>,
+    pub direct_enabled: bool,
+    pub direct_partial: bool,
+    pub route_broadband: usize,
+    pub route_direct: usize,
+    pub route_proxy: usize,
+    pub route_bypassed_by_tun: usize,
+    pub processes: Vec<BackgroundProcessItem>,
+}
+
+/// 后台进程实时扫描报告
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundScanReport {
+    pub scanned_at: i64,
+    pub total_process_count: usize,
+    pub unimportant_group_count: usize,
+    pub unimportant_process_count: usize,
+    pub unimportant_memory_bytes: u64,
+    pub groups: Vec<BackgroundProcessGroup>,
+}
+
+/// 一键退出进程后的动态二次复检结果
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminateGroupResult {
+    pub requested_count: usize,
+    pub terminated_count: usize,
+    pub skipped_protected_count: usize,
+    pub remaining_pids: Vec<u32>,
+    pub remaining_names: Vec<String>,
+    pub all_exited: bool,
+    pub summary: String,
+    pub updated_scan: BackgroundScanReport,
+}
+
+/// 一键彻底卸载微软小组件（Windows Web Experience Pack 等）的执行反馈
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WidgetsUninstallResult {
+    pub removed_packages: Vec<String>,
+    pub terminated_count: usize,
+    pub all_clean: bool,
+    pub summary: String,
+    pub updated_scan: BackgroundScanReport,
 }
 
 /// 核心状态快照
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewaySnapshot {
+    pub recovery_notice: Option<String>,
     pub direct_mode: bool,
     pub status: CoreStatus,
     pub enabled: bool,
