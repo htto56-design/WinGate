@@ -1,12 +1,14 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, Loader2, Power, RefreshCw, Shield } from "lucide-react";
+import { AlertTriangle, Globe2, Loader2, Power, RefreshCw, Shield } from "lucide-react";
 
 import { useAppStore } from "../stores/useAppStore";
+import { formatSpeed } from "../utils/format";
 import { FamilyRoutes } from "./FamilyRoutes";
 import { StatusPill } from "./StatusPill";
 
 export function ForceTakeoverCard() {
   const ft = useAppStore((s) => s.forceTakeover);
+  const telemetry = useAppStore((s) => s.telemetry);
   const directMode = useAppStore((s) => s.gateway.directMode);
   const subCount = useAppStore((s) => s.subscriptions.length);
   const activeSubName = useAppStore(
@@ -14,12 +16,15 @@ export function ForceTakeoverCard() {
   );
   const toggling = useAppStore((s) => s.loading.togglingTakeover);
   const toggleForceTakeover = useAppStore((s) => s.toggleForceTakeover);
+  const applyProxyRoutes = useAppStore((s) => s.applyProxyRoutes);
   const refreshForceTakeover = useAppStore((s) => s.refreshForceTakeover);
 
-  const [targetKind, setTargetKind] = useState<"external_port" | "app_groups" | "wingate_sub">(
+  const [targetKind, setTargetKind] = useState<"app_groups" | "external_port" | "wingate_sub">(
     ft.targetKind === "wingate_sub" && subCount > 0
       ? "wingate_sub"
-      : ft.targetKind === "app_groups" ? "app_groups" : "external_port"
+      : ft.targetKind === "external_port"
+      ? "external_port"
+      : "app_groups"
   );
   const [portInput, setPortInput] = useState(String(ft.targetPort || 10808));
 
@@ -32,24 +37,38 @@ export function ForceTakeoverCard() {
   useEffect(() => {
     if (ft.targetKind === "wingate_sub" && subCount > 0) {
       setTargetKind("wingate_sub");
-    } else if (ft.targetKind === "app_groups") {
-      setTargetKind("app_groups");
     } else if (ft.targetKind === "external_port") {
       setTargetKind("external_port");
+    } else if (ft.targetKind === "app_groups") {
+      setTargetKind("app_groups");
     }
   }, [ft.targetKind, subCount]);
 
   const grouped = targetKind === "app_groups";
   const usesPort = targetKind !== "wingate_sub";
-  const conflictBlocks = targetKind !== "external_port" && Boolean(ft.conflictAdapter);
+  const conflictOwner =
+    ft.conflictAdapterOwner ||
+    telemetry.conflictTunOwner ||
+    ft.conflictAdapter ||
+    telemetry.conflictTunName ||
+    null;
+  const conflictBlocks = targetKind === "wingate_sub" && Boolean(ft.conflictAdapter);
   const parsedPort = Number(portInput);
-  const invalidPort = usesPort && (!Number.isInteger(parsedPort) || parsedPort < 1024 || parsedPort > 65535);
+  const invalidPort =
+    usesPort && (!Number.isInteger(parsedPort) || parsedPort < 1024 || parsedPort > 65535);
+  const wingateTunActive = Boolean(ft.wingateTunActive || telemetry.wingateTunActive);
+  const proxyApps = telemetry.proxyApps ?? [];
+
   const handleToggle = async () => {
     if (ft.enabled) {
       await toggleForceTakeover({ enabled: false });
       return;
     }
     if (invalidPort) return;
+    if (targetKind === "app_groups") {
+      await applyProxyRoutes(parsedPort);
+      return;
+    }
     await toggleForceTakeover({
       enabled: true,
       targetKind,
@@ -60,33 +79,33 @@ export function ForceTakeoverCard() {
 
   return (
     <section
-      className={`hig-card p-4 flex flex-col justify-between gap-3 h-full transition-colors ${
+      className={`hig-card p-3.5 flex flex-col justify-between gap-2.5 transition-colors ${
         ft.enabled
-          ? "border-[var(--status-green)]/55 bg-[var(--status-green-soft)]/18"
+          ? "border-[var(--status-green)]/55 bg-[var(--status-green-soft)]/14"
           : ""
       }`}
     >
-      <div className="space-y-3">
-        {/* 头部：标题 + 状态 + 唯一一键开关 */}
-        <div className="flex items-start justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
+      <div className="space-y-2">
+        {/* 头部：标题 + 状态 + 唯一主控开关 */}
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
             <div
-              className={`w-9 h-9 rounded-control flex items-center justify-center shrink-0 ${
+              className={`w-8 h-8 rounded-control flex items-center justify-center shrink-0 ${
                 ft.enabled
                   ? "bg-[var(--status-green-soft)] text-[var(--status-green)]"
                   : "bg-[var(--accent-soft)] text-[var(--accent)]"
               }`}
             >
-              <Shield className="w-[18px] h-[18px]" strokeWidth={1.75} />
+              <Shield className="w-4 h-4" strokeWidth={1.75} />
             </div>
             <div className="min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
+              <div className="flex items-center gap-1.5 flex-wrap">
                 <h2 className="text-[15px] font-semibold text-ink">
-                  电脑代理
+                  指定软件强制走代理
                 </h2>
                 {ft.enabled ? (
                   <StatusPill tone="green" dot>
-                    已开启
+                    {wingateTunActive ? "WinGate 虚拟网卡运行中" : "已开启"}
                   </StatusPill>
                 ) : (
                   <StatusPill tone="neutral" dot>
@@ -94,10 +113,12 @@ export function ForceTakeoverCard() {
                   </StatusPill>
                 )}
               </div>
-              <p className="text-[12px] text-ink-secondary mt-0.5">
+              <p className="text-[11.5px] text-ink-secondary mt-0.5 leading-snug">
                 {ft.enabled
-                  ? (grouped ? "整组软件按下方选择上网。关闭分组可恢复之前的设置。" : "WinGate 正在管理电脑连接。点击「关闭代理」即可停止。")
-                  : "先选择代理来源，再点击开启。列在「直连软件」中的应用仍使用本地网络。"}
+                  ? grouped
+                    ? "WinGate 自建虚拟网卡按下列名单转发，其余走本地宽带。"
+                    : "WinGate 正在代理电脑连接，点「关闭代理」恢复。"
+                  : "关闭 v2rayN 的 TUN（保留端口）后，仍强制下列软件走代理。"}
               </p>
             </div>
           </div>
@@ -105,15 +126,10 @@ export function ForceTakeoverCard() {
           <button
             type="button"
             disabled={toggling || (!ft.enabled && (invalidPort || conflictBlocks || directMode))}
-            title={
-              !ft.enabled && conflictBlocks
-                ? "其他软件正在接管网络，请先在原软件里关闭它的接管模式"
-                : undefined
-            }
             onClick={() => void handleToggle()}
-            className={`shrink-0 h-[34px] px-3.5 rounded-pill text-[13px] font-medium inline-flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-60 ${
+            className={`shrink-0 h-[31px] px-3 rounded-pill text-[12px] font-medium inline-flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-60 ${
               ft.enabled
-                ? "bg-[var(--status-red)] hover:brightness-95 text-white shadow-[0_2px_8px_rgba(255,59,48,0.22)]"
+                ? "bg-[var(--status-red)] hover:brightness-95 text-white shadow-[0_2px_8px_rgba(255,59,48,0.2)]"
                 : "bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white shadow-[0_2px_8px_rgba(0,113,227,0.2)]"
             }`}
           >
@@ -128,130 +144,195 @@ export function ForceTakeoverCard() {
                   ? "关闭中..."
                   : "开启中..."
                 : ft.enabled
-                ? grouped ? "关闭分组" : "关闭代理"
-                : directMode ? "先关闭一键直连"
-                : conflictBlocks
-                ? "请先关原接管"
-                : grouped ? "开启分组" : "开启代理"}
+                ? "关闭代理"
+                : directMode
+                ? "先关一键直连"
+                : grouped
+                ? "开启强制代理"
+                : "开启整机代理"}
             </span>
           </button>
         </div>
 
-        {/* 若其他软件正在开启虚拟接管网卡，温和说明如何切换 */}
-        {!ft.enabled && ft.conflictAdapter && (
-          <div className="rounded-control bg-[var(--status-amber-soft)] border border-[var(--status-amber)]/35 px-3 py-2 flex items-center justify-between gap-2">
-            <div className="flex items-start gap-2 min-w-0">
+        {/* 若 v2rayN 等其他软件仍开着 TUN，明确区分两者的虚拟网卡 */}
+        {!ft.enabled && conflictOwner && (
+          <div className="rounded-control bg-[var(--status-amber-soft)] border border-[var(--status-amber)]/35 px-2.5 py-1.5 flex items-center justify-between gap-2">
+            <div className="flex items-start gap-1.5 min-w-0">
               <AlertTriangle
                 className="w-3.5 h-3.5 text-[var(--status-amber)] shrink-0 mt-0.5"
                 strokeWidth={1.75}
               />
-              <span className="text-[12px] text-ink leading-snug">
-                {conflictBlocks ? "请先关闭 v2rayN 或其他代理软件的 TUN，保留本机代理端口。" : "检测到 " + ft.conflictAdapter + "。开启后，Edge 等使用 Windows 代理的软件由 WinGate 分流；其他流量继续由原软件管理。"}
+              <span className="text-[11px] text-ink leading-snug">
+                <strong>{conflictOwner}</strong> 开启中；改用 WinGate 分流请先关原软件 TUN（保留 {portInput || "10808"} 端口）。
               </span>
             </div>
             <button
               type="button"
               onClick={() => void refreshForceTakeover()}
               className="shrink-0 p-1 rounded-[6px] bg-surface border border-hairline hover:bg-surface-hover text-ink"
-              title="重新检测"
+              title="重新检测虚拟网卡状态"
             >
-              <RefreshCw className="w-3.5 h-3.5" />
+              <RefreshCw className="w-3 h-3" />
             </button>
           </div>
         )}
 
-        {/* 主体配置区：开启时显示状态，未开启时仅保留最直观的代理端口 */}
+        {/* 运行状态 / 端口选择 */}
         {ft.enabled ? (
-          <div className="rounded-control bg-surface/85 border border-[var(--status-green)]/30 px-3 py-2.5 text-[12px] text-ink space-y-1">
-            <div className="font-medium">{ft.targetLabel}</div>
-            <div className="text-ink-secondary">
+          <div className="rounded-control bg-surface/85 border border-[var(--status-green)]/30 px-2.5 py-1.5 text-[11.5px] text-ink flex items-center justify-between gap-2 flex-wrap">
+            <span className="font-medium">
+              {wingateTunActive
+                ? `WinGateTakeover 网卡 · 转发至 127.0.0.1:${ft.targetPort}`
+                : ft.targetLabel}
+            </span>
+            <span className="text-ink-secondary">
               直连网卡：{ft.physicalInterface || "默认网卡"}
-            </div>
+            </span>
           </div>
         ) : (
-          <div className="space-y-2.5">
-            <div role="group" aria-label="代理方式" className="flex flex-wrap gap-1">
-              {([["external_port", "整机代理"], ["app_groups", "按软件组分流"], ["wingate_sub", "订阅线路"]] as const)
-                .filter(([id]) => id !== "wingate_sub" || subCount > 0)
-                .map(([id, label]) => <button type="button" key={id} aria-pressed={targetKind === id}
-                  onClick={() => setTargetKind(id)} className={"px-3 py-1.5 rounded-control text-xs " +
-                    (targetKind === id ? "bg-[var(--accent)] text-white" : "bg-sidebar text-ink-secondary")}>{label}</button>)}
-            </div>
-            {grouped && <p className="text-xs text-ink-secondary">保留 v2rayN 的本机端口，关闭它的 TUN。WinGate 会启用自己的虚拟网卡，接收软件直接发出的连接。</p>}
-            {usesPort ? (
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-[12px] text-ink-secondary">
-                  代理软件显示的端口号
-                </span>
-                <div className="inline-flex items-center rounded-control border border-hairline bg-canvas overflow-hidden">
-                  <span className="px-2 py-1 text-[12px] text-ink-secondary bg-sidebar border-r border-hairline tabular-nums">
-                    127.0.0.1 :
-                  </span>
-                  <input
-                    aria-label="代理软件的端口号"
-                    aria-invalid={invalidPort}
-                    aria-describedby="port-hint"
-                    type="number"
-                    min={1024}
-                    max={65535}
-                    value={portInput}
-                    onChange={(e) => setPortInput(e.target.value)}
-                    className="w-[74px] px-2 py-1 bg-transparent text-[13px] font-medium text-ink tabular-nums focus:outline-none"
-                    placeholder="10808"
-                  />
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void refreshForceTakeover()}
-                  aria-label="重新检测本机代理端口"
-                  title="重新检测本机代理端口"
-                  className="p-1.5 rounded-control border border-hairline bg-sidebar hover:bg-surface-hover text-ink-secondary hover:text-ink transition-colors"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.5} />
-                </button>
-                <small id="port-hint" className="basis-full text-ink-secondary">{invalidPort ? "请输入 1024 到 65535 之间的整数。" : "在代理软件的设置里找「本地端口」，把对应数字填在这里。"}</small>
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div role="group" aria-label="代理方式" className="inline-flex gap-1 bg-sidebar p-0.5 rounded-control border border-hairline/70">
+                {(
+                  [
+                    ["app_groups", "软件组分流"],
+                    ["external_port", "整机代理"],
+                    ["wingate_sub", "订阅线路"],
+                  ] as const
+                )
+                  .filter(([id]) => id !== "wingate_sub" || subCount > 0)
+                  .map(([id, label]) => (
+                    <button
+                      type="button"
+                      key={id}
+                      aria-pressed={targetKind === id}
+                      onClick={() => setTargetKind(id)}
+                      className={`px-2 py-1 rounded-[6px] text-[11.5px] font-medium transition-colors ${
+                        targetKind === id
+                          ? "bg-[var(--accent)] text-white"
+                          : "text-ink-secondary hover:text-ink"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
               </div>
-            ) : (
-              <div className="text-[12px] text-ink-secondary bg-sidebar px-3 py-2 rounded-control border border-hairline">
+
+              {usesPort && (
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="text-[11px] text-ink-secondary">端口</span>
+                  <div className="inline-flex items-center rounded-control border border-hairline bg-canvas overflow-hidden">
+                    <span className="px-1.5 py-0.5 text-[11px] text-ink-secondary bg-sidebar border-r border-hairline tabular-nums">
+                      127.0.0.1:
+                    </span>
+                    <input
+                      aria-label="代理软件的端口号"
+                      aria-invalid={invalidPort}
+                      type="number"
+                      min={1024}
+                      max={65535}
+                      value={portInput}
+                      onChange={(e) => setPortInput(e.target.value)}
+                      className="w-[58px] px-1.5 py-0.5 bg-transparent text-[11.5px] font-medium text-ink tabular-nums focus:outline-none"
+                      placeholder="10808"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void refreshForceTakeover()}
+                    aria-label="重新检测本机代理端口"
+                    title="重新检测本机代理端口"
+                    className="p-1 rounded-control border border-hairline bg-sidebar hover:bg-surface-hover text-ink-secondary hover:text-ink transition-colors"
+                  >
+                    <RefreshCw className="w-3 h-3" strokeWidth={1.6} />
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {usesPort && ft.detectedPorts.length > 0 && (
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="text-[11px] text-ink-secondary">识别来源：</span>
+                {ft.detectedPorts.slice(0, 3).map((dp) => (
+                  <button
+                    key={dp.port}
+                    type="button"
+                    onClick={() => setPortInput(String(dp.port))}
+                    className={`px-2 py-0.5 rounded-pill text-[10.5px] border tabular-nums transition-colors ${
+                      portInput === String(dp.port)
+                        ? "bg-[var(--accent)] text-white border-[var(--accent)]"
+                        : "bg-sidebar text-ink border-hairline hover:border-[var(--accent)]"
+                    }`}
+                  >
+                    {dp.port} · {dp.displayName}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {targetKind === "wingate_sub" && (
+              <div className="text-[11.5px] text-ink-secondary bg-sidebar px-3 py-1.5 rounded-control border border-hairline">
                 开启后将统一走订阅「{activeSubName || "当前订阅"}」的选定线路
               </div>
             )}
           </div>
         )}
-      </div>
 
-      {grouped && <FamilyRoutes active={ft.enabled && ft.targetKind === "app_groups"} disabled={toggling} />}
-
-      {/* 底部快捷识别的代理端口 */}
-      <div className="pt-2.5 border-t border-hairline flex items-center justify-between gap-2 flex-wrap">
-        {!ft.enabled &&
-        usesPort &&
-        ft.detectedPorts.length > 0 ? (
-          <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-            <span className="text-[11px] text-ink-secondary">已发现端口：</span>
-            {ft.detectedPorts.slice(0, 2).map((dp) => (
-              <button
-                key={dp.port}
-                type="button"
-                onClick={() => setPortInput(String(dp.port))}
-                className={`px-2 py-0.5 rounded-pill text-[11px] border tabular-nums transition-colors ${
-                  portInput === String(dp.port)
-                    ? "bg-[var(--accent)] text-white border-[var(--accent)]"
-                    : "bg-sidebar text-ink border-hairline hover:border-[var(--accent)]"
-                }`}
-              >
-                {dp.port} · {dp.displayName}
-              </button>
-            ))}
+        {/* 实时正在走代理的软件（约 3 行高度，可平滑滚动查看） */}
+        <div className="rounded-control bg-sidebar/75 border border-hairline/80 px-2.5 py-1.5 space-y-1">
+          <div className="flex items-center justify-between text-[11px]">
+            <span className="inline-flex items-center gap-1 font-medium text-ink">
+              <Globe2 className="w-3 h-3 text-[var(--accent)]" />
+              正在走代理的软件（{proxyApps.length}）
+            </span>
+            {proxyApps.length > 3 && (
+              <span className="text-[10.5px] text-ink-secondary">可上下滑动查看全部</span>
+            )}
           </div>
-        ) : (
-          <span className="text-[11px] text-ink-secondary truncate">
-            {ft.physicalInterface
-              ? `当前网卡：${ft.physicalInterface}`
-              : "自动识别本机上网网卡"}
-          </span>
-        )}
+          <div className="max-h-[92px] overflow-y-auto overscroll-contain divide-y divide-hairline/60 pr-1">
+            {proxyApps.length === 0 ? (
+              <div className="py-1 text-[11px] text-ink-secondary">
+                当前暂无活跃软件连接代理通道
+              </div>
+            ) : (
+              proxyApps.map((app) => {
+                const totalBps = app.downBps + app.upBps;
+                return (
+                  <div
+                    key={app.name}
+                    className="h-[28px] flex items-center justify-between gap-2 text-[11.5px]"
+                  >
+                    <div className="min-w-0 flex items-center gap-1.5">
+                      <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] shrink-0" />
+                      <span className="font-medium text-ink truncate">{app.displayName}</span>
+                      <span className="text-[10.5px] text-ink-secondary truncate hidden sm:inline">
+                        {app.viaLabel}
+                      </span>
+                    </div>
+                    <div className="shrink-0 flex items-center gap-1.5 tabular-nums">
+                      {totalBps > 0 && (
+                        <span className="text-[11px] text-ink font-medium">
+                          {formatSpeed(totalBps)}
+                        </span>
+                      )}
+                      <StatusPill tone="blue" className="text-[10.5px] px-1.5 py-0.5">
+                        {app.connections} 连接
+                      </StatusPill>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
       </div>
+
+      {(grouped || (ft.enabled && ft.targetKind === "app_groups")) && (
+        <FamilyRoutes
+          active={ft.enabled && ft.targetKind === "app_groups"}
+          disabled={toggling || directMode}
+        />
+      )}
     </section>
   );
 }

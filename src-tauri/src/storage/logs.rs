@@ -8,6 +8,8 @@ use chrono::Local;
 #[cfg(test)]
 use uuid::Uuid;
 
+use crate::models::DiagnosticLogsSnapshot;
+
 const CURRENT: &str = "wingate.log";
 const PREVIOUS: &str = "wingate.previous.log";
 const CRASH_LOG: &str = "startup-error.log";
@@ -82,6 +84,92 @@ pub fn export(dir: &Path, dest: &Path) -> Result<()> {
     super::write_atomic(dest, &bytes)
 }
 
+fn is_error_or_warning_line(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    lower.contains("[error]")
+        || lower.contains("error")
+        || lower.contains("warn")
+        || lower.contains("panic")
+        || lower.contains("failed")
+        || line.contains("失败")
+        || line.contains("错误")
+        || line.contains("异常")
+        || line.contains("崩溃")
+        || line.contains("中断")
+        || line.contains("超时")
+        || line.contains("拒绝")
+        || line.contains("警告")
+        || line.contains("无法")
+}
+
+/// 读取近期运行日志与报错/崩溃摘要（最新记录排在前面）
+pub fn read_recent_summary(
+    dir: &Path,
+    max_recent: usize,
+    max_errors: usize,
+) -> DiagnosticLogsSnapshot {
+    let _lock = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all_lines: Vec<String> = Vec::new();
+    for name in [PREVIOUS, CURRENT] {
+        if let Ok(raw) = fs::read(dir.join(name)) {
+            let text = String::from_utf8_lossy(&raw);
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    all_lines.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+
+    let mut crash_lines: Vec<String> = Vec::new();
+    if let Ok(raw) = fs::read(dir.join(CRASH_LOG)) {
+        let text = String::from_utf8_lossy(&raw);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                crash_lines.push(trimmed.to_string());
+            }
+        }
+    }
+
+    let total_lines = all_lines.len();
+    let error_lines: Vec<String> = all_lines
+        .iter()
+        .filter(|l| is_error_or_warning_line(l))
+        .cloned()
+        .collect();
+    let error_count = error_lines.len();
+    let crash_count = crash_lines.len();
+
+    let recent_errors = error_lines
+        .into_iter()
+        .rev()
+        .take(max_errors)
+        .collect();
+    let recent_lines = all_lines
+        .into_iter()
+        .rev()
+        .take(max_recent)
+        .collect();
+    let recent_crash = crash_lines
+        .into_iter()
+        .rev()
+        .take(max_errors.max(50))
+        .collect();
+
+    DiagnosticLogsSnapshot {
+        log_path: dir.join(CURRENT).display().to_string(),
+        crash_log_path: dir.join(CRASH_LOG).display().to_string(),
+        total_lines,
+        error_count,
+        crash_count,
+        recent_errors,
+        recent_lines,
+        crash_lines: recent_crash,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,6 +215,27 @@ mod tests {
         let crash_only = fs::read_to_string(dir.join(CRASH_LOG)).unwrap();
         assert!(crash_only.contains("panic step 1"));
         assert!(crash_only.contains("panic step 2"));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn read_recent_summary_extracts_errors_and_crashes_newest_first() {
+        let dir = std::env::temp_dir().join(format!("wingate-summary-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        write_log_line(&dir, "启动 WinGate: is_admin=true");
+        write_log_line(&dir, "[ERROR] 应用软件直连名单失败：端口不可用");
+        write_log_line(&dir, "分流设置已更新");
+        write_crash_log(&dir, "WinGate 异常中断: test panic");
+
+        let snap = read_recent_summary(&dir, 10, 10);
+        assert_eq!(snap.total_lines, 4);
+        assert_eq!(snap.error_count, 2);
+        assert_eq!(snap.crash_count, 1);
+        assert!(snap.recent_errors[0].contains("test panic"));
+        assert!(snap.recent_errors[1].contains("端口不可用"));
+        assert!(snap.recent_lines[0].contains("test panic"));
+        assert!(snap.crash_lines[0].contains("test panic"));
 
         fs::remove_dir_all(dir).unwrap();
     }

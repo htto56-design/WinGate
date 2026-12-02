@@ -56,33 +56,123 @@ export function HomePage() {
   const status = useAppStore((s) => s.gateway.status);
   const recoveryNotice = useAppStore(s => s.gateway.recoveryNotice);
   const enabled = useAppStore((s) => s.gateway.enabled);
-  const takeover = useAppStore((s) => s.forceTakeover.enabled);
+  const activeNodeName = useAppStore((s) => s.gateway.activeNodeName);
+  const forceTakeover = useAppStore((s) => s.forceTakeover);
+  const telemetry = useAppStore((s) => s.telemetry);
+  const takeover = forceTakeover.enabled;
   const loading = useAppStore((s) => s.loading.bootstrapping);
   const [restoreFailed, setRestoreFailed] = useState(false);
   const direct = useAppStore((s) => s.gateway.directMode);
   const busy = useAppStore((s) => s.loading.togglingDirect || s.loading.togglingGateway || s.loading.togglingTakeover || s.loading.switchingMode);
   const toggleDirect = useAppStore((s) => s.toggleDirect);
-  const label = loading ? "正在读取状态" : direct ? "已开启一键直连" : status === "error" ? "代理连接异常" : status === "starting" ? "代理正在连接" : takeover ? "WinGate 正在分流" : enabled ? "正在使用订阅代理" : "WinGate 代理已关闭";
+
+  const detectedFirst = forceTakeover.detectedPorts[0];
+  const upstreamLabel =
+    telemetry.upstreamProxyLabel ||
+    (detectedFirst ? `${detectedFirst.displayName}（127.0.0.1:${detectedFirst.port}）` : "");
+  const extTunName = telemetry.conflictTunName || forceTakeover.conflictAdapter;
+  const extTunOwner =
+    telemetry.conflictTunOwner ||
+    forceTakeover.conflictAdapterOwner ||
+    (extTunName ? `外部虚拟网卡（${extTunName}）` : null);
+  const wingateTunActive = Boolean(telemetry.wingateTunActive || forceTakeover.wingateTunActive);
+  const isGroupMode = takeover && forceTakeover.targetKind === "app_groups";
+
+  const headline = loading
+    ? "正在读取当前网络状态…"
+    : direct
+    ? "已开启一键直连（当前走本地宽带）"
+    : status === "error"
+    ? "代理连接异常"
+    : status === "starting"
+    ? "正在切换网络分流…"
+    : wingateTunActive || isGroupMode
+    ? "WinGate 自建虚拟网卡正在按软件分流"
+    : extTunOwner && takeover
+    ? `${extTunOwner} 与 WinGate 系统分流协作中`
+    : extTunOwner
+    ? `${extTunOwner} 正在接管整机流量`
+    : takeover
+    ? "WinGate 正在通过系统代理分流"
+    : enabled
+    ? `正在使用订阅代理（${activeNodeName || "默认线路"}）`
+    : upstreamLabel
+    ? "原虚拟网卡已关闭，当前默认走本地宽带"
+    : "未开启代理，全部流量走本地宽带";
+
+  const explanation = loading
+    ? "正在探测本机代理端口、虚拟网卡和默认出口…"
+    : direct
+    ? extTunOwner
+      ? `已关闭系统代理；注意 ${extTunOwner} 仍在运行，如需彻底停用请在原软件关闭 TUN。`
+      : "WinGate 代理和 Windows 系统代理均已关闭，所有软件正直接通过本地宽带联网。"
+    : wingateTunActive || isGroupMode
+    ? `WinGate 已自建虚拟网卡（WinGateTakeover）：左侧勾选走代理的软件（含 ChatGPT/Codex、Chrome、Antigravity 等后台组件）正强制经 ${upstreamLabel || `端口 ${forceTakeover.targetPort}`} 联网，其余走本地宽带。`
+    : extTunOwner
+    ? takeover
+      ? `遵循系统代理的软件已由 WinGate 按名单分流；忽略系统代理的软件当前仍经过 ${extTunOwner}。`
+      : `当前无需额外操作，软件正经过 ${extTunOwner} 走代理；如需关闭原 TUN 后改由 WinGate 接管指定软件，请先在原软件关 TUN，再点下方「开启强制代理」。`
+    : takeover
+    ? `WinGate 正在监听分流，但未开启自建虚拟网卡，不认 Windows 系统代理的软件会直连宽带；切到「软件组分流」点击开启即可强制接管。`
+    : enabled
+    ? "当前使用内置订阅线路分流，可在右侧「我的线路」切换地区。"
+    : upstreamLabel
+    ? `已检测到 ${upstreamLabel} 在后台待命；点击左侧「开启强制代理」，WinGate 将自建虚拟网卡让选定软件在无外部 TUN 时依旧强制走代理。`
+    : "未检测到运行中的代理客户端或虚拟网卡；如使用 v2rayN，请先启动它后再回到这里分流。";
 
   return (
     <div className="overview-stack">
       <section className="route-hero">
-        <div className="route-copy"><span className="route-label"><Route size={14} /> 当前上网方式</span>
-          <h2>{label}</h2>
-          {recoveryNotice && <p role="status" className="mt-2 text-sm">{recoveryNotice}</p>}
+        <div className="route-hero-top">
+          <div className="route-copy min-w-0 flex-1">
+            <span className="route-label"><Route size={14} /> 当前网络状态</span>
+            <h2>{headline}</h2>
+            <p className="text-[12px] text-[#d3ede5] leading-snug">{explanation}</p>
+            {recoveryNotice && <p role="status" className="mt-1.5 text-xs text-[#fde68a]">{recoveryNotice}</p>}
+          </div>
+          <div className="route-map shrink-0" aria-hidden="true">
+            <span><Laptop size={20} />电脑</span><i />
+            <span><Route size={20} />{loading ? "读取中" : wingateTunActive ? "WinGate 网卡" : extTunOwner ? "原软件 TUN" : takeover || enabled ? "WinGate" : "本地宽带"}</span><i />
+            <span><Globe2 size={20} />互联网</span>
+          </div>
         </div>
-        <div className="route-map" aria-hidden="true">
-          <span><Laptop size={24} />电脑</span><i />
-          <span><Route size={24} />{loading ? "读取中" : takeover || enabled ? "WinGate" : "原有网络"}</span><i />
-          <span><Globe2 size={24} />互联网</span>
+        <div className="grid grid-cols-3 gap-2 text-[11px]">
+          <div
+            title={`代理来源：${upstreamLabel || "未检测到"}`}
+            className="min-w-0 flex items-center gap-1.5 px-2.5 py-1.5 rounded-[8px] bg-white/10 border border-white/18 text-white"
+          >
+            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${upstreamLabel ? "bg-[#4ade80]" : "bg-white/45"}`} />
+            <span className="text-white/75 shrink-0">代理来源</span>
+            <span className="font-medium truncate">{upstreamLabel || "未检测到"}</span>
+          </div>
+          <div
+            title={`外部虚拟网卡：${extTunOwner ? `${extTunOwner} · 已开启` : "未开启（原 TUN 已关）"}`}
+            className="min-w-0 flex items-center gap-1.5 px-2.5 py-1.5 rounded-[8px] bg-white/10 border border-white/18 text-white"
+          >
+            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${extTunOwner ? "bg-[#fbbf24]" : "bg-white/45"}`} />
+            <span className="text-white/75 shrink-0">外部虚拟网卡</span>
+            <span className="font-medium truncate">{extTunOwner ? `${extTunOwner} · 已开启` : "未开启"}</span>
+          </div>
+          <div
+            title={`WinGate 虚拟网卡：${wingateTunActive ? "WinGateTakeover · 运行中" : takeover ? "未建网卡（仅系统代理）" : "未开启"}`}
+            className="min-w-0 flex items-center gap-1.5 px-2.5 py-1.5 rounded-[8px] bg-white/10 border border-white/18 text-white"
+          >
+            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${wingateTunActive ? "bg-[#4ade80]" : takeover ? "bg-[#38bdf8]" : "bg-white/45"}`} />
+            <span className="text-white/75 shrink-0">WinGate 虚拟网卡</span>
+            <span className="font-medium truncate">{wingateTunActive ? "WinGateTakeover · 运行中" : takeover ? "系统代理分流" : "未开启"}</span>
+          </div>
         </div>
       </section>
       <NetworkAuditPage onHome />
-      <section className="hig-card px-5 py-4 flex items-center justify-between gap-5">
-        <div><h2 className="text-[15px] font-semibold">一键直连</h2>
-          <p className="text-[13px] text-ink-secondary mt-1">开启后，停止 WinGate 代理并关闭 Windows 手动和自动代理。关闭开关会恢复原来的设置和线路。</p>
-          <small className="text-ink-secondary">独立 VPN 和在软件内单独设置的代理，仍需在对应软件里关闭。</small>
-          {direct && restoreFailed && <button type="button" disabled={busy} className="block mt-1 text-accent underline" onClick={() => void toggleDirect(false, false)}>放弃恢复原线路，保持当前网络</button>}
+      <section className="hig-card px-4 py-2 flex items-center justify-between gap-4">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
+            <h2 className="text-[14px] font-semibold">一键直连</h2>
+            <span className="text-[12px] text-ink-secondary">
+              停止 WinGate 并关闭 Windows 系统代理；独立 TUN 或软件内代理需在对应软件中关闭。
+            </span>
+          </div>
+          {direct && restoreFailed && <button type="button" disabled={busy} className="block mt-1 text-xs text-accent underline" onClick={() => void toggleDirect(false, false)}>放弃恢复原线路，保持当前网络</button>}
         </div>
         <div className="flex items-center gap-2 shrink-0"><span className="text-xs text-ink-secondary">{busy ? "切换中…" : direct ? "已开启" : "已关闭"}</span>
           <ToggleSwitch checked={direct} onChange={async (next) => setRestoreFailed(!(await toggleDirect(next)) && !next)} disabled={loading || busy || !isTauriRuntime()} ariaLabel="一键直连" />
@@ -90,7 +180,7 @@ export function HomePage() {
       </section>
       <div className="grid grid-cols-1 min-[1080px]:grid-cols-2 gap-3 items-start">
         <ForceTakeoverCard />
-        <DirectWhitelistCard />
+        <DirectWhitelistCard onHome />
       </div>
       <HomeSpeedSection />
     </div>

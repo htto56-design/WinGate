@@ -477,6 +477,74 @@ impl LocalNetMonitor {
         (None, Vec::new())
     }
 
+    /// 检测 WinGate 自身创建的虚拟网卡（WinGateTakeover）当前是否处于系统活动状态
+    #[cfg(windows)]
+    pub fn detect_wingate_tun_active() -> bool {
+        use std::ptr;
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
+        };
+        use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+
+        let mut table_ptr: *mut MIB_IF_TABLE2 = ptr::null_mut();
+        let status = unsafe { GetIfTable2(&mut table_ptr) };
+        if status != 0 || table_ptr.is_null() {
+            return false;
+        }
+        let mut active = false;
+        unsafe {
+            let count = (*table_ptr).NumEntries as usize;
+            let first_row = (*table_ptr).Table.as_ptr();
+            for i in 0..count {
+                let row: &MIB_IF_ROW2 = &*first_row.add(i);
+                if row.OperStatus != IfOperStatusUp {
+                    continue;
+                }
+                let alias = utf16_to_string(&row.Alias);
+                let desc = utf16_to_string(&row.Description);
+                let lower = format!("{} {}", alias, desc).to_lowercase();
+                if lower.contains("wingatetakeover") {
+                    active = true;
+                    break;
+                }
+            }
+            FreeMibTable(table_ptr as *const _);
+        }
+        active
+    }
+
+    #[cfg(not(windows))]
+    pub fn detect_wingate_tun_active() -> bool {
+        false
+    }
+
+    /// 用直白中文标明外部虚拟网卡归属于哪款代理软件（区分 v2rayN 的 TUN 与 WinGate 自建网卡）
+    pub fn describe_tun_owner(adapter_name: &str, detected_ports: &[DetectedProxyPort]) -> String {
+        let lower = adapter_name.to_lowercase();
+        let has_v2rayn_stack = detected_ports.iter().any(|p| {
+            matches!(
+                p.process_name.to_lowercase().as_str(),
+                "v2rayn.exe" | "xray.exe" | "v2ray.exe" | "sing-box.exe"
+            )
+        });
+        if lower.contains("singbox") || lower.contains("sing-tun") {
+            if has_v2rayn_stack {
+                return format!("v2rayN 的虚拟网卡（{adapter_name}）");
+            }
+            return format!("sing-box 虚拟网卡（{adapter_name}）");
+        }
+        if lower.contains("clash") || lower.contains("mihomo") || lower.contains("meta") {
+            return format!("Clash / Mihomo 虚拟网卡（{adapter_name}）");
+        }
+        if lower.contains("nekoray") {
+            return format!("NekoRay 虚拟网卡（{adapter_name}）");
+        }
+        if lower.contains("v2rayn") {
+            return format!("v2rayN 的虚拟网卡（{adapter_name}）");
+        }
+        format!("其他代理软件虚拟网卡（{adapter_name}）")
+    }
+
     /// 获取当前主物理上网网卡名称（用于绑定 DIRECT 出站，严防接管外部代理端口时发生路由死循环）
     #[cfg(windows)]
     pub fn detect_primary_physical_adapter() -> String {
@@ -550,10 +618,17 @@ impl LocalNetMonitor {
             );
 
             if (is_known_proxy_exe || is_common_proxy_port) && seen.insert(p.port) {
+                let display_name = match lower_exe.as_str() {
+                    "v2rayn.exe" => "v2rayN".into(),
+                    "xray.exe" => "v2rayN (Xray)".into(),
+                    "sing-box.exe" => "v2rayN (sing-box)".into(),
+                    "v2ray.exe" => "v2rayN (V2Ray)".into(),
+                    _ => p.display_name.clone(),
+                };
                 found.push(DetectedProxyPort {
                     port: p.port,
                     process_name: p.process_name.clone(),
-                    display_name: p.display_name.clone(),
+                    display_name,
                     protocol_hint: if p.port == 10809 {
                         "http".into()
                     } else {
@@ -563,16 +638,47 @@ impl LocalNetMonitor {
             }
         }
 
-        // 优先把 10808 / 7890 等最常见端口排前面
-        found.sort_by_key(|d| match d.port {
-            10808 => 0,
-            7890 => 1,
-            7897 => 2,
-            10809 => 3,
-            1080 => 4,
-            _ => 100 + d.port as u32,
+        // 优先把 v2rayN / xray / sing-box 及 10808 / 10809 等常见端口排在前面
+        found.sort_by_key(|d| {
+            let exe_rank = match d.process_name.to_lowercase().as_str() {
+                "v2rayn.exe" | "xray.exe" | "v2ray.exe" | "sing-box.exe" => 0u32,
+                "clash.exe" | "clash-verge.exe" => 10,
+                _ => 20,
+            };
+            let port_rank = match d.port {
+                10808 => 0u32,
+                10809 => 1,
+                7890 => 2,
+                7897 => 3,
+                1080 => 4,
+                _ => 50 + d.port as u32,
+            };
+            (exe_rank, port_rank)
         });
         found
+    }
+
+    /// 根据自动识别到的本地代理端口列表生成直白的代理来源说明（例如「v2rayN (Xray)（127.0.0.1:10808）」）
+    pub fn resolve_upstream_proxy_info(
+        detected_ports: &[DetectedProxyPort],
+        preferred_port: Option<u16>,
+    ) -> (Option<u16>, Option<String>) {
+        if let Some(pref) = preferred_port {
+            if let Some(dp) = detected_ports.iter().find(|d| d.port == pref) {
+                return (
+                    Some(dp.port),
+                    Some(format!("{}（127.0.0.1:{}）", dp.display_name, dp.port)),
+                );
+            }
+            return (Some(pref), Some(format!("本机代理（127.0.0.1:{}）", pref)));
+        }
+        if let Some(dp) = detected_ports.first() {
+            return (
+                Some(dp.port),
+                Some(format!("{}（127.0.0.1:{}）", dp.display_name, dp.port)),
+            );
+        }
+        (None, None)
     }
 
     #[cfg(windows)]
@@ -1807,11 +1913,19 @@ pub fn friendly_process_name(exe_name: &str) -> String {
     let lower = exe_name.to_lowercase();
     match lower.as_str() {
         "chrome.exe" => "Google Chrome 浏览器".into(),
-        "msedge.exe" => "Microsoft Edge 浏览器".into(),
+        "msedge.exe" | "msedge_proxy.exe" | "msedge_pwa_launcher.exe" | "pwahelper.exe" => "Microsoft Edge 浏览器".into(),
         "firefox.exe" => "Firefox 浏览器".into(),
         "brave.exe" => "Brave 浏览器".into(),
         "wechat.exe" | "weixin.exe" | "wechatappex.exe" => "微信".into(),
-        "qq.exe" | "qqnt.exe" => "QQ".into(),
+        "qq.exe" | "qqnt.exe" | "tim.exe" => "QQ".into(),
+        "workbuddy.exe" | "workbuddyai.exe" | "sandbox-center.exe" => "WorkBuddy".into(),
+        "doubao.exe" | "doubao_proxy.exe" | "doubao_browser_proxy.exe" | "doubaolinkrouter.exe" => "豆包".into(),
+        "doubaowork.exe" | "doubaowork_proxy.exe" | "doubaowork_browser_proxy.exe" => "豆包工作 (DoubaoWork)".into(),
+        "qoder.exe" | "qoder cn.exe" | "qoder launcher.exe" | "qoder cn launcher.exe" => "Qoder".into(),
+        "chatgpt.exe" => "ChatGPT".into(),
+        "codex.exe" | "codex-app-server.exe" | "codex-command-runner.exe" => "Codex".into(),
+        "antigravity.exe" | "language_server.exe" => "Antigravity".into(),
+        "wps.exe" | "et.exe" | "wpp.exe" | "wpspdf.exe" | "wpscloudsvr.exe" | "promecefpluginhost.exe" => "WPS Office".into(),
         "dingtalk.exe" => "钉钉".into(),
         "feishu.exe" | "lark.exe" => "飞书".into(),
         "steam.exe" | "steamwebhelper.exe" => "Steam".into(),
@@ -1954,6 +2068,25 @@ mod tests {
         assert_eq!(risk_high, "high");
         let (_, risk_safe, _) = evaluate_port_security("TCP", 10808, true, "v2rayN.exe");
         assert_eq!(risk_safe, "safe");
+
+        let v2_ports = vec![DetectedProxyPort {
+            port: 10808,
+            process_name: "xray.exe".into(),
+            display_name: "v2rayN (Xray)".into(),
+            protocol_hint: "socks5".into(),
+        }];
+        assert_eq!(
+            LocalNetMonitor::describe_tun_owner("singbox_tun", &v2_ports),
+            "v2rayN 的虚拟网卡（singbox_tun）"
+        );
+        assert_eq!(
+            LocalNetMonitor::describe_tun_owner("singbox_tun", &[]),
+            "sing-box 虚拟网卡（singbox_tun）"
+        );
+        assert_eq!(
+            LocalNetMonitor::describe_tun_owner("Meta", &[]),
+            "Clash / Mihomo 虚拟网卡（Meta）"
+        );
     }
 
     #[test]

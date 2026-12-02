@@ -3,8 +3,21 @@ export type CoreStatus = "running" | "paused" | "starting" | "error";
 export type ThemeMode = "system" | "light" | "dark";
 export type NavTab = "home" | "processes" | "devices" | "proxy" | "subscriptions" | "bypass" | "audit" | "recovery" | "settings";
 
-export type AppFamily = "openai" | "wps" | "edge" | "wechat" | "qq" | "workbuddy";
+export type AppFamily =
+  | "openai"
+  | "chrome"
+  | "antigravity"
+  | "wps"
+  | "edge"
+  | "wechat"
+  | "qq"
+  | "workbuddy"
+  | "doubao"
+  | "doubaowork"
+  | "qoder"
+  | `${string}.exe`;
 export type FamilyRoute = "proxy" | "direct";
+export type AppRouteMode = "direct" | "proxy" | "default";
 export interface AppSettings {
   familyRoutes: Partial<Record<AppFamily, FamilyRoute>>;
   autoStart: boolean;
@@ -237,6 +250,12 @@ export interface TelemetrySnapshot {
   appRoutes: Record<string, { broadband: number; direct: number; proxy: number; bypassedByTun?: number }>;
   appEntryLost: boolean;
   conflictTunName?: string | null;
+  conflictTunOwner?: string | null;
+  wingateTunActive?: boolean;
+  upstreamProxyLabel?: string | null;
+  upstreamProxyPort?: number | null;
+  systemProxyEnabled?: boolean;
+  systemProxyServer?: string;
   downBps: number;
   upBps: number;
   proxyBps: number;
@@ -315,7 +334,7 @@ export interface DetectedProxyPort {
 
 export interface ForceTakeoverStatus {
   enabled: boolean;
-  targetKind: "external_port" | "wingate_sub" | string;
+  targetKind: "app_groups" | "external_port" | "wingate_sub" | string;
   targetPort: number;
   targetProtocol: "auto" | "socks5" | "http" | string;
   targetLabel: string;
@@ -323,6 +342,8 @@ export interface ForceTakeoverStatus {
   physicalInterface: string;
   detectedPorts: DetectedProxyPort[];
   conflictAdapter: string | null;
+  wingateTunActive?: boolean;
+  conflictAdapterOwner?: string | null;
 }
 
 export interface BootstrapPayload {
@@ -420,4 +441,15 @@ export interface RuleFileStatus {
   localModified: number | null;
   upstreamUpdated: string | null;
   status: "unchecked" | "missing" | "unknown" | "same" | "different";
+}
+
+export interface DiagnosticLogsSnapshot {
+  logPath: string;
+  crashLogPath: string;
+  totalLines: number;
+  errorCount: number;
+  crashCount: number;
+  recentErrors: string[];
+  recentLines: string[];
+  crashLines: string[];
 }

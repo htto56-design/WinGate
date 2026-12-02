@@ -1,8 +1,10 @@
 import { create } from "zustand";
 
 import { api, isTauriRuntime } from "../api/tauri";
+import { buildAppRouteModePatch } from "../utils/appFamilies";
 import { runWebRtcLeakTest } from "../utils/webrtcCheck";
 import type {
+  AppRouteMode,
   AppSettings,
   BackgroundScanReport,
   BackgroundProcessItem,
@@ -40,7 +42,14 @@ const defaultSettings: AppSettings = {
   customDirectProcesses: [],
   customDirectPathRules: [],
   pausedDirectProcesses: [],
-  familyRoutes: {},
+  familyRoutes: {
+    openai: "proxy",
+    chrome: "proxy",
+    antigravity: "proxy",
+    doubao: "direct",
+    doubaowork: "direct",
+    qoder: "direct",
+  },
 };
 
 const defaultGateway: GatewaySnapshot = {
@@ -104,7 +113,7 @@ const defaultProxies: ProxyOverview = {
 
 const defaultForceTakeover: ForceTakeoverStatus = {
   enabled: false,
-  targetKind: "external_port",
+  targetKind: "app_groups",
   targetPort: 10808,
   targetProtocol: "auto",
   targetLabel: "未开启",
@@ -112,6 +121,8 @@ const defaultForceTakeover: ForceTakeoverStatus = {
   physicalInterface: "",
   detectedPorts: [],
   conflictAdapter: null,
+  wingateTunActive: false,
+  conflictAdapterOwner: null,
 };
 
 export function applyThemeToDocument(theme: ThemeMode) {
@@ -201,6 +212,7 @@ interface AppStoreState {
     targetPort?: number;
     targetProtocol?: string;
   }) => Promise<boolean>;
+  applyProxyRoutes: (targetPort?: number) => Promise<boolean>;
   dismissCrashBanner: () => Promise<void>;
   scanBackgroundProcesses: (silent?: boolean) => Promise<void>;
   terminateBackgroundGroup: (
@@ -219,6 +231,11 @@ interface AppStoreState {
   updateSettings: (
     patch: Partial<AppSettings>,
     toastMessage?: string
+  ) => Promise<boolean>;
+  setAppRouteMode: (
+    exeName: string,
+    mode: AppRouteMode,
+    displayLabel?: string
   ) => Promise<boolean>;
 }
 
@@ -666,9 +683,25 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       get().pushToast(
         "success",
         params.enabled
-          ? (grouped ? "已开启按软件组分流" : "已开启电脑代理")
-          : (grouped ? "已关闭软件组分流，已恢复原网络设置" : "已关闭电脑代理，已恢复原网络设置")
+          ? (grouped ? "已开启指定软件强制代理（WinGate 自建虚拟网卡）" : "已开启电脑代理")
+          : (grouped ? "已关闭 WinGate 软件分流，已恢复原网络设置" : "已关闭电脑代理，已恢复原网络设置")
       );
+      return true;
+    } catch (err) {
+      get().pushToast("error", String(err));
+      return false;
+    } finally {
+      set((s) => ({ loading: { ...s.loading, togglingTakeover: false } }));
+    }
+  },
+
+  applyProxyRoutes: async (targetPort) => {
+    if (!isTauriRuntime()) return false;
+    set((s) => ({ loading: { ...s.loading, togglingTakeover: true } }));
+    try {
+      const data = await api.applyProxyRoutes(targetPort);
+      get().applyBootstrap(data);
+      get().pushToast("success", "已启用强制代理分流，选定软件将通过指定代理端口联网");
       return true;
     } catch (err) {
       get().pushToast("error", String(err));
@@ -809,5 +842,31 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       get().pushToast("error", String(err));
       return false;
     }
+  },
+
+  setAppRouteMode: async (exeName, mode, displayLabel) => {
+    const { patch, label } = buildAppRouteModePatch(
+      get().settings,
+      exeName,
+      mode,
+      displayLabel
+    );
+    const toast =
+      mode === "direct"
+        ? `${label} 已设为强制走本地`
+        : mode === "proxy"
+        ? `${label} 已设为强制走代理`
+        : `${label} 已设为不管（按默认规则走）`;
+    const ok = await get().updateSettings(patch, toast);
+    if (!ok || !isTauriRuntime()) return ok;
+
+    if (mode === "direct" && !get().gateway.enabled && !get().gateway.directMode) {
+      try {
+        get().applyBootstrap(await api.applyAppRoutes());
+      } catch {
+        // 规则已保存，尚未选择代理入口时无需覆盖原报错
+      }
+    }
+    return true;
   },
 }));

@@ -44,10 +44,51 @@ pub const QQ_DIRECT_PROCESSES: &[&str] = &[
 /// WorkBuddy 全系列主程序与沙盒工具进程名（子目录中的 node.exe 由目录规则自动覆盖）
 pub const WORKBUDDY_DIRECT_PROCESSES: &[&str] = &[
     "WorkBuddy.exe",
+    "WorkBuddyAI.exe",
+    "workbuddy-editor-sdk-supervisor.exe",
+    "WorkBuddyShareTarget.exe",
     "sandbox-center.exe",
     "betterleaks.exe",
     "sandbox-cli.exe",
     "editor_sdk.exe",
+];
+
+/// Microsoft Edge 独有进程名（公共 helper 如 notification_helper.exe 通过 Microsoft\Edge\Application 目录正则精确覆盖，避免与 Chrome 混淆）
+pub const EDGE_DIRECT_PROCESSES: &[&str] = &[
+    "msedge.exe",
+    "msedge_proxy.exe",
+    "msedge_pwa_launcher.exe",
+    "pwahelper.exe",
+    "MicrosoftEdgeUpdate.exe",
+];
+
+/// 豆包桌面端独有进程名（通用辅助进程由 AppData\Local\Doubao 等目录规则覆盖）
+pub const DOUBAO_DIRECT_PROCESSES: &[&str] = &[
+    "Doubao.exe",
+    "Doubao_proxy.exe",
+    "Doubao_browser_proxy.exe",
+    "DoubaoLinkRouter.exe",
+];
+
+/// 豆包工作（DoubaoWork）独有进程名（aha_doctor / file_utils_host / ghelper 等由专属目录规则覆盖，避免误匹配普通版豆包）
+pub const DOUBAOWORK_DIRECT_PROCESSES: &[&str] = &[
+    "DoubaoWork.exe",
+    "DoubaoWork_proxy.exe",
+    "DoubaoWork_browser_proxy.exe",
+];
+
+/// Qoder（含国际版 / 中文版）独有进程与扩展组件名
+pub const QODER_DIRECT_PROCESSES: &[&str] = &[
+    "Qoder.exe",
+    "Qoder CN.exe",
+    "Qoder Launcher.exe",
+    "Qoder CN Launcher.exe",
+    "QoderPluginJob.exe",
+    "QoderComputerUse.exe",
+    "qoder-fast-update-trust.exe",
+    "appshot_bare_modifier_monitor.exe",
+    "qmind-context-hook.exe",
+    "qoder-context-hook.exe",
 ];
 
 const WECHAT_DIRECT_DOMAINS: &[&str] = &[
@@ -173,7 +214,9 @@ pub fn collect_direct_whitelist_processes(
         }
     }
     if bypass_edge {
-        push_unique("msedge.exe");
+        for p in EDGE_DIRECT_PROCESSES {
+            push_unique(p);
+        }
     }
     if bypass_workbuddy {
         for p in WORKBUDDY_DIRECT_PROCESSES {
@@ -195,6 +238,7 @@ pub struct SynthesisParams {
     pub controller_secret: String,
     pub personal_rules: Vec<PersonalRule>,
     pub force_tun: bool,
+    pub family_routes: crate::models::FamilyRoutes,
     pub physical_interface: Option<String>,
     pub dns_port: u16,
     /// 强制不走代理、始终直连本地网卡的应用进程白名单
@@ -210,8 +254,8 @@ pub struct SynthesisParams {
 /// 强制接管本机已有代理端口（如 v2rayN 10808）的虚拟网卡合成参数
 #[derive(Debug, Clone)]
 pub struct ForcePortTakeoverParams {
-    /// Some enables per-family split routing, including when all families follow their defaults.
-    pub family_routes: Option<crate::models::FamilyRoutes>,
+    pub grouped: bool,
+    pub family_routes: crate::models::FamilyRoutes,
     pub use_system_proxy: bool,
     pub target_port: u16,
     /// "socks5" 或 "http"
@@ -516,6 +560,18 @@ pub fn synthesize_runtime_yaml(
         .unwrap_or_default();
 
     let mut final_rules: Vec<Value> = Vec::new();
+    if !params.family_routes.is_empty() {
+        append_lan_rules(&mut final_rules);
+        for (family, route) in &params.family_routes {
+            let target = if *route == crate::models::FamilyRoute::Proxy { primary_group.as_str() } else { "DIRECT" };
+            for matcher in family.matchers() {
+                final_rules.push(Value::String(format!("{matcher},{target}")));
+                if *route == crate::models::FamilyRoute::Proxy {
+                    final_rules.push(Value::String(format!("{matcher},REJECT")));
+                }
+            }
+        }
+    }
 
     // 最高优先级：用户开启的“应用强制本地直连白名单”（例如微信、QQ、以及软件专属目录子进程，绝不走代理）
     for proc_name in &params.direct_whitelist_processes {
@@ -539,7 +595,7 @@ pub fn synthesize_runtime_yaml(
     // 改用 `mode: rule` + `[白名单 DIRECT, 局域网 DIRECT, MATCH,<主线路>]`，
     // 既保证除白名单外 100% 流量强制走代理，又确保微信 / QQ 始终严格走本地直连！
     let use_rule_for_global_with_whitelist = params.force_tun
-        || (params.mode == GatewayMode::Global && !params.direct_whitelist_processes.is_empty());
+        || (params.mode == GatewayMode::Global && (!params.direct_whitelist_processes.is_empty() || !params.family_routes.is_empty()));
 
     if use_rule_for_global_with_whitelist {
         for lan_rule in [
@@ -712,7 +768,7 @@ pub fn synthesize_force_port_takeover_yaml(params: &ForcePortTakeoverParams) -> 
     root.insert("bind-address".into(), Value::String("127.0.0.1".into()));
     root.insert("mode".into(), Value::String("rule".into()));
     root.insert("log-level".into(), Value::String("warning".into()));
-    root.insert("ipv6".into(), Value::Bool(params.family_routes.is_some()));
+    root.insert("ipv6".into(), Value::Bool(params.grouped));
     root.insert(
         "external-controller".into(),
         Value::String(format!("127.0.0.1:{}", params.controller_port)),
@@ -733,7 +789,7 @@ pub fn synthesize_force_port_takeover_yaml(params: &ForcePortTakeoverParams) -> 
     }
 
     if !params.use_system_proxy {
-        let direct_dns = |family, fallback| params.family_routes.as_ref().and_then(|m| m.get(&family))
+        let direct_dns = |family, fallback| params.family_routes.get(&family)
             .map_or(fallback, |route| *route == crate::models::FamilyRoute::Direct);
         root.insert(
             "dns".into(),
@@ -744,7 +800,7 @@ pub fn synthesize_force_port_takeover_yaml(params: &ForcePortTakeoverParams) -> 
             )),
         );
         let mut tun = build_takeover_tun_map(!has_iface);
-        if params.family_routes.is_some() {
+        if params.grouped {
             tun.insert("inet6-address".into(), Value::Sequence(vec!["fdfe:dcba:9876::1/126".into()]));
         }
         root.insert("tun".into(), Value::Mapping(tun));
@@ -789,7 +845,7 @@ pub fn synthesize_force_port_takeover_yaml(params: &ForcePortTakeoverParams) -> 
         "mihomo.exe".into(),
     ];
     // In system-proxy mode WinGate's own website IP check must follow the default app route.
-    if !params.use_system_proxy && params.family_routes.is_none() { bypass_procs.push("WinGate.exe".into()); }
+    if !params.use_system_proxy && !params.grouped { bypass_procs.push("WinGate.exe".into()); }
     if let Some(owner) = params
         .owner_process_name
         .as_deref()
@@ -803,10 +859,10 @@ pub fn synthesize_force_port_takeover_yaml(params: &ForcePortTakeoverParams) -> 
     for name in &bypass_procs {
         rules.push(Value::String(format!("PROCESS-NAME,{name},{direct_target}")));
     }
-    if let Some(routes) = &params.family_routes {
+    if params.grouped || !params.family_routes.is_empty() {
         // LAN requests and the upstream core must never be forwarded back through the upstream.
         append_lan_rules(&mut rules);
-        for (family, route) in routes {
+        for (family, route) in &params.family_routes {
             let target = match route {
                 crate::models::FamilyRoute::Proxy => proxy_name,
                 crate::models::FamilyRoute::Direct => direct_target,
@@ -839,7 +895,7 @@ pub fn synthesize_force_port_takeover_yaml(params: &ForcePortTakeoverParams) -> 
         }
     }
 
-    if params.family_routes.is_some() {
+    if params.grouped {
         // Programs already using the manual proxy enter the mixed port. Raw sockets enter through TUN.
         rules.push(Value::String(format!("IN-PORT,{},{proxy_name}", params.mixed_port)));
         rules.push(Value::String("MATCH,DIRECT".into()));
@@ -854,35 +910,93 @@ pub fn synthesize_force_port_takeover_yaml(params: &ForcePortTakeoverParams) -> 
 
 
 impl crate::models::AppFamily {
-    pub(crate) fn process_names(self) -> Vec<&'static str> {
+    pub(crate) fn process_names(&self) -> Vec<&str> {
         use crate::models::AppFamily::*;
         match self {
-            Openai => vec!["ChatGPT.exe", "Codex.exe", "codex-app-server.exe"],
+            Program(name) => vec![name.as_str()],
+            Openai => vec![
+                "ChatGPT.exe",
+                "codex.exe",
+                "codex-app-server.exe",
+                "codex-code-mode-host.exe",
+                "codex-computer-use-swift.exe",
+                "codex-windows-sandbox-service.exe",
+                "codex-command-runner.exe",
+                "node_repl.exe",
+            ],
+            // 仅匹配 Chrome 独有进程名；通用 helper 由 Google\Chrome\Application 与 GoogleUpdater 目录规则精确命中，避免误抢占 Edge 同名进程
+            Chrome => vec![
+                "chrome.exe",
+                "chrome_proxy.exe",
+                "chrome_pwa_launcher.exe",
+            ],
+            Antigravity => vec!["Antigravity.exe", "language_server.exe"],
             Wps => crate::windows::procman::WPS_MAIN_EXES.iter().chain(crate::windows::procman::WPS_BG_EXES).copied().collect(),
-            Edge => vec!["msedge.exe"],
+            Edge => EDGE_DIRECT_PROCESSES.to_vec(),
             Wechat => WECHAT_DIRECT_PROCESSES.to_vec(),
             Qq => QQ_DIRECT_PROCESSES.to_vec(),
             Workbuddy => WORKBUDDY_DIRECT_PROCESSES.to_vec(),
+            Doubao => DOUBAO_DIRECT_PROCESSES.to_vec(),
+            Doubaowork => DOUBAOWORK_DIRECT_PROCESSES.to_vec(),
+            Qoder => QODER_DIRECT_PROCESSES.to_vec(),
         }
     }
 
-    pub(crate) fn path_patterns(self) -> Vec<String> {
+    pub(crate) fn path_patterns(&self) -> Vec<String> {
         use crate::models::AppFamily::*;
-        // Restrict shared helper names (node, WebView, etc.) to software-specific installation directories.
+        // 仅在专属安装目录内匹配共享辅助进程（node、pwsh、WebView 等），避免误伤无关工具
         let subdirs: &[&str] = match self {
-            Openai => &[r"WindowsApps[\\/]+OpenAI\.(?:Codex|ChatGPT)(?:-Desktop)?_[^\\/]+",
-                        r"node_modules[\\/]@openai[\\/]codex(?:-win32-[^\\/]+)?",
-                        r"Programs[\\/](?:ChatGPT|Codex)"],
-            Wps => &[r"Kingsoft[\\/]WPS Office"],
-            Edge => &[r"Microsoft[\\/]Edge[\\/]Application"],
+            Program(_) => &[],
+            Openai => &[
+                r"WindowsApps[\\/]+OpenAI\.(?:Codex|ChatGPT|CodexPrimaryRuntime)[^\\/]*",
+                r"\.codex",
+                r"node_modules[\\/]@openai[\\/]codex(?:-win32-[^\\/]+)?",
+                r"Programs[\\/](?:ChatGPT|Codex)",
+            ],
+            Chrome => &[
+                r"Google[\\/]Chrome[\\/]Application",
+                r"Google[\\/]GoogleUpdater",
+            ],
+            Antigravity => &[
+                r"Programs[\\/]antigravity",
+                r"\.gemini[\\/]antigravity",
+                r"\.gemini[\\/]config[\\/]plugins",
+            ],
+            Wps => &[r"Kingsoft[\\/](?:WPS Office|WPSOFF~1)"],
+            Edge => &[
+                r"Microsoft[\\/]Edge[\\/]Application",
+                r"Microsoft[\\/]EdgeUpdate",
+            ],
             Wechat => &[r"Tencent[\\/](?:WeChat|Weixin)"],
             Qq => &[r"Tencent[\\/](?:QQ|QQNT|TIM)"],
-            Workbuddy => &[r"Programs[\\/]WorkBuddy", r"\.workbuddy"],
+            Workbuddy => &[
+                r"(?:Programs|Program Files)[\\/]WorkBuddy(?:AI)?",
+                r"\.workbuddy",
+                r"@genieworkbuddy-desktop-updater",
+            ],
+            Doubao => &[
+                r"AppData[\\/]Local[\\/]Doubao",
+                r"AppData[\\/]Local[\\/]DoubaoLinkRouter",
+                r"AppData[\\/]Local[\\/]aha_doctor[\\/]Doubao",
+                r"AppData[\\/]Roaming[\\/]Doubao",
+            ],
+            Doubaowork => &[
+                r"AppData[\\/]Local[\\/]DoubaoWork",
+                r"AppData[\\/]Local[\\/]aha_doctor[\\/]DoubaoWork",
+                r"AppData[\\/]Roaming[\\/]DoubaoWork",
+            ],
+            Qoder => &[
+                r"Programs[\\/]Qoder(?:\s+CN)?",
+                r"AppData[\\/]Local[\\/]Qoder(?:\s+CN)?",
+                r"AppData[\\/]Local[\\/]qoder(?:-cn)?-updater",
+                r"AppData[\\/]Roaming[\\/](?:Qoder|com\.qoder(?:cn)?\.app\.stable)",
+                r"\.qoder",
+            ],
         };
         subdirs.iter().map(|dir| format!(r"(?i)[\\/]{dir}[\\/]")).collect()
     }
 
-    fn matchers(self) -> Vec<String> {
+    fn matchers(&self) -> Vec<String> {
         self.process_names().into_iter().map(|n| format!("PROCESS-NAME,{n}"))
             .chain(self.path_patterns().into_iter().map(|p| format!("PROCESS-PATH-REGEX,{p}"))).collect()
     }
@@ -1163,6 +1277,7 @@ mod tests {
                 action: "direct".into(),
                 created_at: 1,
             }],
+            family_routes: Default::default(),
             force_tun: false,
             physical_interface: None,
             dns_port: 1053,
@@ -1245,7 +1360,7 @@ proxies:
     #[test]
     fn external_tun_uses_a_physical_ipv4_outbound_for_edge_only_when_selected() {
         let mut p = ForcePortTakeoverParams {
-            family_routes: None,
+            grouped: false,            family_routes: Default::default(),
             use_system_proxy: true, target_port: 10808, target_protocol: "socks5".into(),
             owner_process_name: None, physical_interface: Some("WLAN".into()), mixed_port: 7897,
             controller_port: 19090, controller_secret: "test".into(), dns_port: 1053,
@@ -1278,7 +1393,18 @@ proxies:
         let dir = std::env::temp_dir().join(format!("wingate-groups-{}", uuid::Uuid::new_v4()));
         ensure_geo_files(&resources, &dir)?;
         let mut params = ForcePortTakeoverParams {
-            family_routes: Some([(Openai, Proxy), (Wps, Direct), (Edge, Proxy)].into_iter().collect()),
+            grouped: true,
+            family_routes: [
+                (Openai, Proxy),
+                (Chrome, Proxy),
+                (Antigravity, Proxy),
+                (Wps, Direct),
+                (Edge, Proxy),
+                (Doubao, Direct),
+                (Doubaowork, Direct),
+                (Qoder, Direct),
+                (Program("cursor.exe".into()), Proxy),
+            ].into_iter().collect(),
             use_system_proxy: false, target_port: 10808, target_protocol: "socks5".into(),
             owner_process_name: Some("xray.exe".into()), physical_interface: None, mixed_port: 17897,
             controller_port: 19095, controller_secret: "test".into(), dns_port: 11053,
@@ -1293,19 +1419,60 @@ proxies:
             assert_eq!(config["tun"]["enable"].as_bool(), Some(true));
             let rules: Vec<_> = config["rules"].as_sequence().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
             let index = |rule: &str| rules.iter().position(|r| *r == rule).unwrap();
-            assert!(index("PROCESS-NAME,xray.exe,DIRECT") < index("PROCESS-NAME,Codex.exe,本地强接管出口"));
+            assert!(index("PROCESS-NAME,xray.exe,DIRECT") < index("PROCESS-NAME,codex.exe,本地强接管出口"));
             assert!(index("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve") < index("PROCESS-NAME,ChatGPT.exe,本地强接管出口"));
             assert!(index("PROCESS-NAME,msedge.exe,本地强接管出口") < index("PROCESS-NAME,msedge.exe,DIRECT"));
             assert!(index("PROCESS-NAME,wpscloudsvr.exe,DIRECT") < index("IN-PORT,17897,本地强接管出口"));
+            assert!(rules.contains(&"PROCESS-NAME,chrome.exe,本地强接管出口"));
+            assert!(!rules.contains(&"PROCESS-NAME,notification_helper.exe,本地强接管出口"));
+            assert!(!rules.contains(&"PROCESS-NAME,elevation_service.exe,本地强接管出口"));
+            assert!(rules.contains(&"PROCESS-NAME,Antigravity.exe,本地强接管出口"));
+            assert!(rules.contains(&"PROCESS-NAME,language_server.exe,本地强接管出口"));
+            assert!(rules.contains(&"PROCESS-NAME,Doubao.exe,DIRECT"));
+            assert!(rules.contains(&"PROCESS-NAME,DoubaoWork.exe,DIRECT"));
+            assert!(rules.contains(&"PROCESS-NAME,Qoder.exe,DIRECT"));
+            assert!(rules.contains(&"PROCESS-NAME,Qoder CN.exe,DIRECT"));
+            assert!(rules.contains(&"PROCESS-NAME,cursor.exe,本地强接管出口"));
             assert_eq!(rules.last(), Some(&"MATCH,DIRECT"));
-            assert_eq!(rules.contains(&"PROCESS-NAME,Codex.exe,REJECT"), protocol == "http");
+            assert_eq!(rules.contains(&"PROCESS-NAME,codex.exe,REJECT"), protocol == "http");
         }
         let openai_paths = regex::RegexSet::new(Openai.path_patterns())?;
         assert!(openai_paths.is_match(r"C:\Program Files\WindowsApps\OpenAI.Codex_1.2_x64__abc\app\resources\node.exe"));
+        assert!(openai_paths.is_match(r"C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntime.v26-1130-87-0_26.1130.87.0_x64__3k8sg7r9htsxt\dependencies\node\bin\node.exe"));
+        assert!(openai_paths.is_match(r"C:\Users\htto5\.codex\plugins\.plugin-appserver\codex-command-runner.exe"));
         assert!(!openai_paths.is_match(r"C:\Program Files\nodejs\node.exe"));
+        let ag_paths = regex::RegexSet::new(Antigravity.path_patterns())?;
+        assert!(ag_paths.is_match(r"C:\Users\htto5\AppData\Local\Programs\antigravity\resources\bin\language_server.exe"));
+        assert!(ag_paths.is_match(r"C:\Users\htto5\.gemini\antigravity\plugin_data\gdrive\bin\gdrive-1015343799.exe"));
+        assert!(!ag_paths.is_match(r"C:\Windows\System32\cmd.exe"));
+        let chrome_paths = regex::RegexSet::new(Chrome.path_patterns())?;
+        assert!(chrome_paths.is_match(r"C:\Program Files\Google\Chrome\Application\158.0.8127.89\notification_helper.exe"));
+        assert!(!chrome_paths.is_match(r"C:\Program Files (x86)\Microsoft\Edge\Application\158.0.4370.45\notification_helper.exe"));
+        let edge_paths = regex::RegexSet::new(Edge.path_patterns())?;
+        assert!(edge_paths.is_match(r"C:\Program Files (x86)\Microsoft\Edge\Application\158.0.4370.45\notification_helper.exe"));
+        assert!(edge_paths.is_match(r"C:\Program Files (x86)\Microsoft\EdgeUpdate\1.3.323.19\MicrosoftEdgeUpdate.exe"));
+        assert!(!edge_paths.is_match(r"C:\Windows\System32\cmd.exe"));
+        let wb_paths = regex::RegexSet::new(Workbuddy.path_patterns())?;
+        assert!(wb_paths.is_match(r"C:\Program Files\WorkBuddy\WorkBuddy.exe"));
+        assert!(wb_paths.is_match(r"C:\Program Files\WorkBuddyAI\WorkBuddyAI.exe"));
+        assert!(wb_paths.is_match(r"C:\Users\htto5\AppData\Local\@genieworkbuddy-desktop-updater\installer.exe"));
+        let doubao_paths = regex::RegexSet::new(Doubao.path_patterns())?;
+        assert!(doubao_paths.is_match(r"C:\Users\htto5\AppData\Local\Doubao\Application\app\aha_doctor\aha_doctor.exe"));
+        assert!(doubao_paths.is_match(r"C:\Users\htto5\AppData\Local\DoubaoLinkRouter\bin\2.38.20\DoubaoLinkRouter.exe"));
+        assert!(!doubao_paths.is_match(r"C:\Users\htto5\AppData\Local\DoubaoWork\Application\app\DoubaoWork.exe"));
+        let dw_paths = regex::RegexSet::new(Doubaowork.path_patterns())?;
+        assert!(dw_paths.is_match(r"C:\Users\htto5\AppData\Local\DoubaoWork\Application\app\DoubaoWork.exe"));
+        assert!(dw_paths.is_match(r"C:\Users\htto5\AppData\Local\aha_doctor\DoubaoWork\aha.exe"));
+        assert!(!dw_paths.is_match(r"C:\Users\htto5\AppData\Local\Doubao\Application\Doubao.exe"));
+        let qoder_paths = regex::RegexSet::new(Qoder.path_patterns())?;
+        assert!(qoder_paths.is_match(r"C:\Users\htto5\AppData\Local\Programs\Qoder\Qoder.exe"));
+        assert!(qoder_paths.is_match(r"C:\Users\htto5\AppData\Local\Programs\Qoder CN\Qoder CN.exe"));
+        assert!(qoder_paths.is_match(r"C:\Users\htto5\.qoder\bin\qoder-computer-use\QoderComputerUse.exe"));
+        assert!(!qoder_paths.is_match(r"C:\Windows\System32\cmd.exe"));
         assert!(regex::RegexSet::new(Wps.path_patterns())?.is_match(r"C:\Kingsoft\WPS Office\12\office6\helper.exe"));
-        params.family_routes.as_mut().unwrap().clear();
-        assert!(!synthesize_force_port_takeover_yaml(&params)?.contains("PROCESS-NAME,Codex.exe"));
+        assert!(regex::RegexSet::new(Wps.path_patterns())?.is_match(r"C:\Users\htto5\AppData\Local\Kingsoft\WPSOFF~1\1210~1.296\office6\wps.exe"));
+        params.family_routes.clear();
+        assert!(!synthesize_force_port_takeover_yaml(&params)?.contains("PROCESS-NAME,codex.exe"));
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }
@@ -1327,7 +1494,7 @@ proxies:
             &["C:\\Apps\\baidunetdisk.exe".into()],
         );
         let yaml = synthesize_force_port_takeover_yaml(&ForcePortTakeoverParams {
-            family_routes: None,
+            grouped: false,            family_routes: Default::default(),
             use_system_proxy: false,
             target_port: 10808,
             target_protocol: "socks5".into(),

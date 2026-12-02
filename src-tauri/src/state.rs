@@ -127,13 +127,35 @@ enum ExternalMode { Automatic, SystemProxy, AppList }
 
 impl AppSettings {
     pub fn active_direct_apps(&self) -> Vec<String> {
+        let is_proxy = |family: crate::models::AppFamily| {
+            self.family_routes.get(&family) == Some(&crate::models::FamilyRoute::Proxy)
+        };
+        let bypass_wechat = self.bypass_wechat && !is_proxy(crate::models::AppFamily::Wechat);
+        let bypass_qq = self.bypass_qq && !is_proxy(crate::models::AppFamily::Qq);
+        let bypass_edge = self.bypass_edge && !is_proxy(crate::models::AppFamily::Edge);
+        let bypass_workbuddy =
+            self.bypass_workbuddy && !is_proxy(crate::models::AppFamily::Workbuddy);
+        let mut custom = Vec::new();
+        for p in &self.custom_direct_processes {
+            let lower = p.to_lowercase();
+            let overridden_to_proxy = self.family_routes.iter().any(|(fam, route)| {
+                *route == crate::models::FamilyRoute::Proxy
+                    && fam
+                        .process_names()
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case(&lower))
+            });
+            if !overridden_to_proxy {
+                custom.push(p.clone());
+            }
+        }
         collect_direct_whitelist_processes(
             self.direct_app_whitelist_enabled,
-            self.bypass_wechat,
-            self.bypass_qq,
-            self.bypass_edge,
-            self.bypass_workbuddy,
-            &self.custom_direct_processes,
+            bypass_wechat,
+            bypass_qq,
+            bypass_edge,
+            bypass_workbuddy,
+            &custom,
         )
     }
 }
@@ -226,7 +248,7 @@ impl AppState {
         }
 
         let (today_up, today_down) = db.get_today_traffic_split().unwrap_or((0, 0));
-        let daily_history = db.get_recent_daily_traffic(7).unwrap_or_default();
+        let daily_history = db.get_recent_daily_traffic(30).unwrap_or_default();
         let now = Local::now().timestamp();
         let history = (0..60)
             .map(|i| SpeedSample {
@@ -407,6 +429,34 @@ impl AppState {
         procman::compact_safe_path_rules(dirs)
     }
 
+    /// 汇总实际生效的家族级路由策略：
+    /// - 勾选强制走代理的家族始终保留
+    /// - 若开启总开关，同时补全 Edge/微信/QQ/WorkBuddy 等内置家族的路径匹配规则（已被显式设为 Proxy 的除外）
+    pub fn effective_family_routes(&self, settings: &AppSettings) -> crate::models::FamilyRoutes {
+        use crate::models::{AppFamily, FamilyRoute, FamilyRoutes};
+        let mut routes = FamilyRoutes::new();
+        for (family, route) in &settings.family_routes {
+            if *route == FamilyRoute::Proxy || settings.direct_app_whitelist_enabled {
+                routes.insert(family.clone(), *route);
+            }
+        }
+        if settings.direct_app_whitelist_enabled {
+            if settings.bypass_edge {
+                routes.entry(AppFamily::Edge).or_insert(FamilyRoute::Direct);
+            }
+            if settings.bypass_wechat {
+                routes.entry(AppFamily::Wechat).or_insert(FamilyRoute::Direct);
+            }
+            if settings.bypass_qq {
+                routes.entry(AppFamily::Qq).or_insert(FamilyRoute::Direct);
+            }
+            if settings.bypass_workbuddy {
+                routes.entry(AppFamily::Workbuddy).or_insert(FamilyRoute::Direct);
+            }
+        }
+        routes
+    }
+
     /// 供后台扫描命令与退出命令读取当前有效白名单（进程名 + 目录规则）
     pub fn current_direct_apps_and_paths(&self) -> (Vec<String>, Vec<String>) {
         let settings = self.settings.lock().unwrap().clone();
@@ -441,6 +491,7 @@ impl AppState {
         let direct_whitelist_path_rules = self.active_direct_path_rules(&settings);
 
         Ok(SynthesisParams {
+            family_routes: self.effective_family_routes(&settings),
             mixed_port: settings.mixed_port,
             mode,
             controller_port,
@@ -755,6 +806,10 @@ impl AppState {
         }
         let detected_ports = LocalNetMonitor::detect_local_proxy_ports(&ports, mixed_port);
         let conflict_adapter = LocalNetMonitor::detect_conflict_tun_adapter();
+        let conflict_adapter_owner = conflict_adapter
+            .as_deref()
+            .map(|tun| LocalNetMonitor::describe_tun_owner(tun, &detected_ports));
+        let wingate_tun_active = LocalNetMonitor::detect_wingate_tun_active();
         let cached_iface = self.telemetry.lock().unwrap().active_adapter_name.clone();
         let physical_interface = if !cached_iface.is_empty() {
             cached_iface
@@ -765,6 +820,8 @@ impl AppState {
         let mut ft = self.force_takeover.lock().unwrap();
         ft.detected_ports = detected_ports.clone();
         ft.conflict_adapter = conflict_adapter;
+        ft.conflict_adapter_owner = conflict_adapter_owner;
+        ft.wingate_tun_active = wingate_tun_active;
         if !physical_interface.is_empty() {
             ft.physical_interface = physical_interface;
         }
@@ -778,7 +835,7 @@ impl AppState {
         ft.clone()
     }
 
-    /// 一键开启或关闭「全局网络接管」
+    /// 一键开启或关闭「全局网络接管 / 按软件组分流」
     pub async fn toggle_force_takeover(
         &self,
         enabled: bool,
@@ -796,6 +853,35 @@ impl AppState {
 
         self.ensure_proxy_allowed()?;
         if target_kind.as_deref() == Some("app_groups") && *self.enabled.lock().unwrap() {
+            // 若当前仅是由直连白名单临时借用的系统代理入口，允许平滑升级为 WinGate 自建虚拟网卡分流
+            if self.list_owns_core() {
+                let prev_ctx = self.active_external_takeover.lock().unwrap().clone();
+                if let Some(ctx) = prev_ctx {
+                    self.stop_gateway_inner(true)?;
+                    let port = target_port.unwrap_or(ctx.target_port);
+                    let res = self
+                        .start_takeover_locked(
+                            Some("app_groups".into()),
+                            Some(port),
+                            target_protocol.clone(),
+                            ExternalMode::Automatic,
+                        )
+                        .await;
+                    if let Err(err) = res {
+                        let _ = self
+                            .start_takeover_locked(
+                                Some("external_port".into()),
+                                Some(ctx.target_port),
+                                Some(ctx.target_protocol),
+                                ExternalMode::AppList,
+                            )
+                            .await;
+                        return Err(err);
+                    }
+                    self.db.set_meta_value(RESUME_APP_ROUTES, "")?;
+                    return Ok(self.force_takeover_snapshot());
+                }
+            }
             anyhow::bail!("请先关闭当前 WinGate 代理，再开启按软件组分流");
         }
         self.db.set_meta_value(RESUME_APP_ROUTES, "")?;
@@ -816,6 +902,18 @@ impl AppState {
         self.active_external_takeover.lock().unwrap().as_ref().is_some_and(|ctx| ctx.list_owned)
     }
 
+    /// 检查是否存在需要保持「本地直连白名单」运行的规则（排除默认强制走代理的 family_routes 避免误阻止停核）
+    fn has_direct_rules(&self, settings: &AppSettings) -> bool {
+        let has_direct_family = settings.direct_app_whitelist_enabled
+            && settings
+                .family_routes
+                .values()
+                .any(|route| *route == crate::models::FamilyRoute::Direct);
+        !settings.active_direct_apps().is_empty()
+            || !self.active_direct_path_rules(settings).is_empty()
+            || has_direct_family
+    }
+
     // Called with op_lock held; persist first so a database failure can't tear down a working session.
     pub async fn save_policy_settings(&self, settings: &AppSettings, reload: bool) -> Result<()> {
         self.db.save_settings(settings)?;
@@ -826,21 +924,20 @@ impl AppState {
             && previous.custom_direct_path_rules == settings.custom_direct_path_rules)
             .then(|| names(&previous).symmetric_difference(&names(settings)).cloned().collect::<std::collections::HashSet<_>>());
         let mut patterns = Vec::new();
-        if self.group_routing_active() {
+        {
             if let Some(names) = &mut changed {
-                let families: std::collections::BTreeSet<_> = previous.family_routes.keys().chain(settings.family_routes.keys()).collect();
+                let prev_eff = self.effective_family_routes(&previous);
+                let next_eff = self.effective_family_routes(settings);
+                let families: std::collections::BTreeSet<_> = prev_eff.keys().chain(next_eff.keys()).collect();
                 for family in families {
-                    if previous.family_routes.get(family) != settings.family_routes.get(family) {
+                    if prev_eff.get(family) != next_eff.get(family) {
                         names.extend(family.process_names().iter().map(|name| name.to_lowercase()));
                         patterns.extend(family.path_patterns());
                     }
                 }
             }
         }
-        let result = if self.list_owns_core()
-            && settings.active_direct_apps().is_empty()
-            && self.active_direct_path_rules(settings).is_empty()
-        {
+        let result = if self.list_owns_core() && !self.has_direct_rules(settings) {
             self.stop_gateway_inner(true)
         } else {
             self.apply_runtime_policy_change(changed.as_ref(), &patterns).await
@@ -879,7 +976,15 @@ impl AppState {
         }
         let fast_ports = LocalNetMonitor::scan_listen_ports_fast();
         let candidates = LocalNetMonitor::detect_local_proxy_ports(&fast_ports, own_mixed);
-        if candidates.len() == 1 {
+        if candidates.len() == 1
+            || (!candidates.is_empty()
+                && candidates.iter().all(|c| {
+                    matches!(
+                        c.process_name.to_lowercase().as_str(),
+                        "v2rayn.exe" | "xray.exe" | "v2ray.exe" | "sing-box.exe"
+                    )
+                }))
+        {
             return Ok(candidates[0].port);
         }
         anyhow::bail!("未检测到唯一的本机系统代理，请在「电脑代理」选择来源并开启")
@@ -889,7 +994,7 @@ impl AppState {
         self.ensure_proxy_allowed()?;
         let has_rules = {
             let s = self.settings.lock().unwrap();
-            !s.active_direct_apps().is_empty() || !self.active_direct_path_rules(&s).is_empty()
+            self.has_direct_rules(&s)
         };
         anyhow::ensure!(has_rules, "请先选择要走本地网络的软件");
         if let Some((entry, _)) = self.app_proxy_entry() {
@@ -905,6 +1010,50 @@ impl AppState {
         if let Some(context) = self.active_external_takeover.lock().unwrap().as_ref().filter(|ctx| ctx.list_owned) {
             self.db.set_meta_value(RESUME_APP_ROUTES, &context.target_port.to_string())?;
         }
+        Ok(())
+    }
+
+    pub async fn apply_proxy_routes(&self, target_port: Option<u16>) -> Result<()> {
+        let _guard = self.op_lock.lock().await;
+        self.ensure_proxy_allowed()?;
+        let running = *self.enabled.lock().unwrap();
+        let context = self.active_external_takeover.lock().unwrap().clone();
+        let conflict = LocalNetMonitor::detect_conflict_tun_adapter();
+        if let Some(tun_name) = conflict {
+            let mixed_port = self.settings.lock().unwrap().mixed_port;
+            let ports = LocalNetMonitor::scan_listen_ports_fast();
+            let detected = LocalNetMonitor::detect_local_proxy_ports(&ports, mixed_port);
+            let owner = LocalNetMonitor::describe_tun_owner(&tun_name, &detected);
+            anyhow::bail!(
+                "检测到 {owner} 正在开启，当前软件已由原软件接管走代理；如需改由 WinGate 自建虚拟网卡按软件分流，请先在 v2rayN 关闭 TUN（保留本机端口），再点击开启。"
+            );
+        }
+        if running {
+            let Some(ctx) = context else {
+                anyhow::bail!("当前正在使用「我的线路」订阅代理，请先暂停订阅代理再开启按端口分流");
+            };
+            if !ctx.use_system_proxy { return Ok(()); }
+
+            // 仅依赖系统代理的列表模式无法拦截不走系统代理的桌面软件；升级前先释放系统代理入口再建立 WinGate 虚拟网卡
+            if !self.is_admin { anyhow::bail!("请以管理员身份启动 WinGate，以便建立自建虚拟网卡并接入忽略系统代理的软件"); }
+            let port = target_port.filter(|&p| p >= 1024).unwrap_or(ctx.target_port);
+            self.stop_gateway_inner(true)?;
+            let start = self.start_takeover_locked(Some("app_groups".into()), Some(port),
+                Some(ctx.target_protocol.clone()), ExternalMode::Automatic).await;
+            if let Err(err) = start {
+                let mode = if ctx.list_owned { ExternalMode::AppList } else { ExternalMode::SystemProxy };
+                self.start_takeover_locked(Some("external_port".into()), Some(ctx.target_port),
+                    Some(ctx.target_protocol), mode).await.context("启动分流失败，恢复原代理入口也失败")?;
+                return Err(err);
+            }
+        } else {
+            let port = match target_port.filter(|&p| p >= 1024) {
+                Some(p) => p,
+                None => self.detect_upstream_proxy_port_fallback()?,
+            };
+            self.start_takeover_locked(Some("app_groups".into()), Some(port), Some("auto".into()), ExternalMode::Automatic).await?;
+        }
+        self.db.set_meta_value(RESUME_APP_ROUTES, "")?;
         Ok(())
     }
 
@@ -936,7 +1085,11 @@ impl AppState {
             next.direct_app_whitelist_enabled = true;
         }
 
-        let is_edge_exe = |lower: &str| lower == "msedge.exe";
+        let is_edge_exe = |lower: &str| {
+            crate::config::synthesizer::EDGE_DIRECT_PROCESSES
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(lower))
+        };
         let is_wechat_exe = |lower: &str| {
             crate::config::synthesizer::WECHAT_DIRECT_PROCESSES
                 .iter()
@@ -952,6 +1105,21 @@ impl AppState {
                 .iter()
                 .any(|p| p.eq_ignore_ascii_case(lower))
         };
+        let is_doubao_exe = |lower: &str| {
+            crate::config::synthesizer::DOUBAO_DIRECT_PROCESSES
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(lower))
+        };
+        let is_doubaowork_exe = |lower: &str| {
+            crate::config::synthesizer::DOUBAOWORK_DIRECT_PROCESSES
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(lower))
+        };
+        let is_qoder_exe = |lower: &str| {
+            crate::config::synthesizer::QODER_DIRECT_PROCESSES
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(lower))
+        };
 
         for raw in &exe_names {
             let clean = sanitize_process_name(raw);
@@ -961,18 +1129,54 @@ impl AppState {
             let lower = clean.to_lowercase();
             if is_edge_exe(&lower) {
                 next.bypass_edge = enabled;
+                if enabled {
+                    next.family_routes.remove(&crate::models::AppFamily::Edge);
+                }
                 continue;
             }
             if is_wechat_exe(&lower) {
                 next.bypass_wechat = enabled;
+                if enabled {
+                    next.family_routes.remove(&crate::models::AppFamily::Wechat);
+                }
                 continue;
             }
             if is_qq_exe(&lower) {
                 next.bypass_qq = enabled;
+                if enabled {
+                    next.family_routes.remove(&crate::models::AppFamily::Qq);
+                }
                 continue;
             }
             if is_workbuddy_exe(&lower) {
                 next.bypass_workbuddy = enabled;
+                if enabled {
+                    next.family_routes.remove(&crate::models::AppFamily::Workbuddy);
+                }
+                continue;
+            }
+            if is_doubao_exe(&lower) {
+                if enabled {
+                    next.family_routes.insert(crate::models::AppFamily::Doubao, crate::models::FamilyRoute::Direct);
+                } else {
+                    next.family_routes.remove(&crate::models::AppFamily::Doubao);
+                }
+                continue;
+            }
+            if is_doubaowork_exe(&lower) {
+                if enabled {
+                    next.family_routes.insert(crate::models::AppFamily::Doubaowork, crate::models::FamilyRoute::Direct);
+                } else {
+                    next.family_routes.remove(&crate::models::AppFamily::Doubaowork);
+                }
+                continue;
+            }
+            if is_qoder_exe(&lower) {
+                if enabled {
+                    next.family_routes.insert(crate::models::AppFamily::Qoder, crate::models::FamilyRoute::Direct);
+                } else {
+                    next.family_routes.remove(&crate::models::AppFamily::Qoder);
+                }
                 continue;
             }
             if enabled {
@@ -1035,7 +1239,7 @@ impl AppState {
         let previous = self.db.get_meta_value(RESUME_APP_ROUTES)?;
         if *self.enabled.lock().unwrap() || self.direct_backup()?.is_some() { return Ok(false); }
         let settings = self.settings.lock().unwrap().clone();
-        if settings.active_direct_apps().is_empty() && self.active_direct_path_rules(&settings).is_empty() {
+        if !self.has_direct_rules(&settings) {
             return Ok(false);
         }
         // A fresh install has preset defaults too. Only migrate a list already saved on disk.
@@ -1212,7 +1416,8 @@ impl AppState {
             let direct_path_rules = self.active_direct_path_rules(&settings);
 
             let yaml = synthesize_force_port_takeover_yaml(&ForcePortTakeoverParams {
-                family_routes: grouped.then(|| settings.family_routes.clone()),
+                grouped,
+                family_routes: self.effective_family_routes(&settings),
                 use_system_proxy,
                 target_port: port,
                 target_protocol: detected_proto.clone(),
@@ -1334,7 +1539,8 @@ impl AppState {
                 let direct_whitelist = settings.active_direct_apps();
                 let direct_path_rules = self.active_direct_path_rules(&settings);
                 let yaml = synthesize_force_port_takeover_yaml(&ForcePortTakeoverParams {
-                    family_routes: self.group_routing_active().then(|| settings.family_routes.clone()),
+                    grouped: self.group_routing_active(),
+                    family_routes: self.effective_family_routes(&settings),
                     use_system_proxy: ctx.use_system_proxy,
                     target_port: ctx.target_port,
                     target_protocol: ctx.target_protocol,
@@ -1438,11 +1644,11 @@ impl AppState {
         }
         let restore = async {
             if let Some((kind, port, protocol)) = backup.takeover {
-                let has_any_direct_rules = {
+                let keep_backup = {
                     let s = self.settings.lock().unwrap().clone();
-                    !s.active_direct_apps().is_empty() || !self.active_direct_path_rules(&s).is_empty()
+                    self.has_direct_rules(&s) || (kind == "app_groups" && !s.family_routes.is_empty())
                 };
-                if backup.list_owned && !has_any_direct_rules {
+                if backup.list_owned && !keep_backup {
                     if let Some(prev) = backup.previous_system_proxy {
                         let target = sysproxy::usable_exit_proxy(prev, self.active_mixed_port(), sysproxy::loopback_listening);
                         sysproxy::restore_system_proxy(&target)?;
@@ -1644,10 +1850,33 @@ impl AppState {
     }
 
     pub fn bootstrap_payload(&self) -> Result<BootstrapPayload> {
-        // Drop every snapshot guard before querying other parts of the state.
+        // 先收集接管与实时来源状态，确保界面首帧即可显示代理来源与虚拟网卡状态
+        let force_takeover = self.force_takeover_snapshot();
         let settings = self.settings.lock().unwrap().clone();
         let proxies = self.proxies.lock().unwrap().clone();
-        let telemetry = self.telemetry.lock().unwrap().clone();
+        let mut telemetry = self.telemetry.lock().unwrap().clone();
+        if telemetry.conflict_tun_name.is_none() {
+            telemetry.conflict_tun_name = force_takeover.conflict_adapter.clone();
+        }
+        if telemetry.conflict_tun_owner.is_none() {
+            telemetry.conflict_tun_owner = force_takeover.conflict_adapter_owner.clone();
+        }
+        if !telemetry.wingate_tun_active {
+            telemetry.wingate_tun_active = force_takeover.wingate_tun_active;
+        }
+        if telemetry.upstream_proxy_label.is_none() {
+            let preferred = if force_takeover.enabled && force_takeover.target_kind != "wingate_sub" {
+                Some(force_takeover.target_port)
+            } else {
+                None
+            };
+            let (port, label) = LocalNetMonitor::resolve_upstream_proxy_info(
+                &force_takeover.detected_ports,
+                preferred,
+            );
+            telemetry.upstream_proxy_port = port;
+            telemetry.upstream_proxy_label = label;
+        }
         Ok(BootstrapPayload {
             gateway: self.gateway_snapshot(),
             settings,
@@ -1655,7 +1884,7 @@ impl AppState {
             proxies,
             rules: self.db.list_personal_rules()?,
             telemetry,
-            force_takeover: self.force_takeover_snapshot(),
+            force_takeover,
         })
     }
 }
@@ -1832,6 +2061,7 @@ mod tests {
         settings.bypass_wechat = false;
         settings.bypass_qq = false;
         settings.bypass_workbuddy = false;
+        settings.family_routes.retain(|_, r| *r != crate::models::FamilyRoute::Direct);
 
         let verify_edge = std::env::var_os("WINGATE_LIVE_VERIFY_EDGE").is_some();
         let baseline = if verify_edge { Some(edge_asn(&paths.data_dir.join("edge-before")).await?) } else { None };
@@ -2005,7 +2235,7 @@ mod tests {
             .any(|d| d.contains("WPS Office")));
 
         let yaml = synthesize_force_port_takeover_yaml(&ForcePortTakeoverParams {
-            family_routes: None,
+            grouped: false,            family_routes: Default::default(),
             use_system_proxy: true,
             target_port: 10808,
             target_protocol: "socks5".into(),
@@ -2064,7 +2294,7 @@ mod tests {
 
         for use_system_proxy in [false, true] {
             let yaml = synthesize_force_port_takeover_yaml(&ForcePortTakeoverParams {
-                family_routes: None,
+                grouped: false,                family_routes: Default::default(),
                 use_system_proxy,
                 target_port: 10808,
                 target_protocol: "socks5".into(),
@@ -2220,6 +2450,40 @@ mod tests {
         );
 
         drop(restore);
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn default_proxy_family_routes_do_not_block_direct_list_core_release() -> Result<()> {
+        let paths = test_paths();
+        let data_dir = paths.data_dir.clone();
+        let state = AppState::initialize_at(paths)?;
+
+        // 初始化后默认包含 ChatGPT/Codex、Chrome、Antigravity 走代理；此时关闭全部直连规则不应阻碍 list-owned 核心退出
+        let mut settings = state.settings.lock().unwrap().clone();
+        assert_eq!(settings.family_routes, crate::models::default_family_routes());
+        assert!(state.has_direct_rules(&settings));
+
+        settings.direct_app_whitelist_enabled = false;
+        assert!(!state.has_direct_rules(&settings));
+
+        // 即使直连总开关开着，如果所有常用直连项都关掉且只有走代理家族，也必须判定为无直连规则
+        settings.direct_app_whitelist_enabled = true;
+        settings.bypass_edge = false;
+        settings.bypass_wechat = false;
+        settings.bypass_qq = false;
+        settings.bypass_workbuddy = false;
+        settings.family_routes.retain(|_, r| *r != crate::models::FamilyRoute::Direct);
+        assert!(!state.has_direct_rules(&settings));
+
+        // 把 WPS 整套家族设为直连时，has_direct_rules 必须识别为有效直连规则
+        settings
+            .family_routes
+            .insert(crate::models::AppFamily::Wps, crate::models::FamilyRoute::Direct);
+        assert!(state.has_direct_rules(&settings));
+
         drop(state);
         let _ = std::fs::remove_dir_all(data_dir);
         Ok(())

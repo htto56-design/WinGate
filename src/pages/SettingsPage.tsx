@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Download, LogOut, ShieldCheck } from "lucide-react";
 import { api, isTauriRuntime } from "../api/tauri";
+import { DiagnosticLogsPanel } from "../components/DiagnosticLogsPanel";
 import { ToggleSwitch } from "../components/ToggleSwitch";
 import type { RuleFileStatus, ThemeMode } from "../types";
 import { useAppStore } from "../stores/useAppStore";
@@ -198,15 +199,18 @@ export function SettingsPage() {
             </div>)}
             {ruleError && <p role="status" className="text-xs text-[var(--status-red)]">{ruleError}</p>}
           </div>
-          <div className="px-5 py-4 flex items-center justify-between gap-4 flex-wrap">
-            <div>
-              <h3 className="text-[14px] font-medium text-ink">诊断日志</h3>
-              <p className="text-[12px] text-ink-secondary mt-0.5">保存近期运行记录与异常崩溃日志，便于排查断网、分流和闪退问题。日志可能包含 IP、网卡名称和本机路径。</p>
+          <div className="px-5 py-4 space-y-3">
+            <div className="flex items-center justify-between gap-4 flex-wrap">
+              <div>
+                <h3 className="text-[14px] font-medium text-ink">诊断与报错日志</h3>
+                <p className="text-[12px] text-ink-secondary mt-0.5">查看及保存近期运行记录、报错与崩溃日志（`startup-error.log`），便于排查断网、分流和闪退问题。</p>
+              </div>
+              <button type="button" onClick={() => void exportLog()} disabled={exporting || !isTauriRuntime()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-control border border-hairline text-[13px] font-medium disabled:opacity-50">
+                <Download size={15} />{exporting ? "正在导出…" : "导出诊断日志"}
+              </button>
             </div>
-            <button type="button" onClick={() => void exportLog()} disabled={exporting || !isTauriRuntime()}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-control border border-hairline text-[13px] font-medium disabled:opacity-50">
-              <Download size={15} />{exporting ? "正在导出…" : "导出诊断日志"}
-            </button>
+            <DiagnosticLogsPanel compact />
           </div>
           <div className="px-5 py-4 flex items-center justify-between gap-4 flex-wrap">
             <div>

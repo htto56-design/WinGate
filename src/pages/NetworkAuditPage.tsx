@@ -12,7 +12,7 @@ import {
 import { api, isTauriRuntime, writeClipboardSafe } from "../api/tauri";
 import { StatusPill } from "../components/StatusPill";
 import { useAppStore } from "../stores/useAppStore";
-import { formatDateTime } from "../utils/format";
+import { formatDateTime, formatTimeWithSeconds } from "../utils/format";
 
 export function NetworkAuditPage({ onHome = false }: { onHome?: boolean }) {
   const fullReport = useAppStore((s) => s.envReport);
@@ -33,9 +33,12 @@ export function NetworkAuditPage({ onHome = false }: { onHome?: boolean }) {
     }
   }, [onHome]);
 
-  const gateway = useAppStore(s => s.gateway.enabled);
-  const direct = useAppStore(s => s.gateway.directMode);
-  const entryLost = useAppStore(s => s.telemetry.appEntryLost);
+  const gateway = useAppStore((s) => s.gateway.enabled);
+  const direct = useAppStore((s) => s.gateway.directMode);
+  const entryLost = useAppStore((s) => s.telemetry.appEntryLost);
+  const takeoverEnabled = useAppStore((s) => s.forceTakeover.enabled);
+  const conflictTunName = useAppStore((s) => s.telemetry.conflictTunName);
+  const wingateTunActive = useAppStore((s) => s.telemetry.wingateTunActive);
   const [refresh, setRefresh] = useState(0);
   const [checkingIp, setCheckingIp] = useState(false);
   const [ipError, setIpError] = useState("");
@@ -61,7 +64,7 @@ export function NetworkAuditPage({ onHome = false }: { onHome?: boolean }) {
     const timer = window.setInterval(check, 60000);
     document.addEventListener("visibilitychange", check);
     return () => { cancelled = true; window.clearInterval(timer); document.removeEventListener("visibilitychange", check); };
-  }, [onHome, gateway, direct, entryLost, refresh]);
+  }, [onHome, gateway, direct, entryLost, takeoverEnabled, conflictTunName, wingateTunActive, refresh]);
   const handleCopyIp = async (ip: string) => {
     if (!ip) return;
     const ok = await writeClipboardSafe(ip);
@@ -76,24 +79,40 @@ export function NetworkAuditPage({ onHome = false }: { onHome?: boolean }) {
     : "";
 
   return (
-    <div className={onHome ? "hig-card p-4 space-y-3" : "space-y-6"}>
+    <div className={onHome ? "hig-card p-3 space-y-2" : "space-y-6"}>
       {/* 顶部标题与刷新检测按钮 */}
-      <div className="flex items-start justify-between gap-4 flex-wrap">
-        <div><h2 className="text-base font-semibold">{onHome ? "当前被认定的 IP 与归属地" : "检查网络"}</h2>
-          <p className="text-xs text-ink-secondary mt-1">{onHome ? "对照网站看到的默认出口和本地宽带出口。单个软件的线路请看下方实时连接。" : "查看电脑的网络出口、域名解析和浏览器网络检测结果。"}</p>
-          {onHome && envReport && <small className="text-ink-secondary">上次检测 {formatDateTime(envReport.checkedAt)}</small>}
-          {onHome && ipError && <p role="status" className="text-xs">{ipError}</p>}</div>
+      <div className="flex items-center justify-between gap-3 flex-wrap">
+        <div className="min-w-0">
+          {onHome ? (
+            <div className="flex items-center gap-2 flex-wrap">
+              <h2 className="text-[14px] font-semibold text-ink">当前被认定的 IP 与归属地</h2>
+              <span className="text-[11px] text-ink-secondary tabular-nums">
+                {checkingIp
+                  ? "正在刷新出口信息…"
+                  : envReport
+                  ? `更新于 ${formatTimeWithSeconds(envReport.checkedAt)} · 每 60 秒自动刷新`
+                  : "等待初次检测"}
+              </span>
+              {ipError && <span role="status" className="text-[11px] text-[var(--status-red)]">{ipError}</span>}
+            </div>
+          ) : (
+            <>
+              <h2 className="text-[15px] font-semibold">检查网络</h2>
+              <p className="text-xs text-ink-secondary mt-0.5">查看电脑的网络出口、域名解析和浏览器网络检测结果。</p>
+            </>
+          )}
+        </div>
 
         <button
           type="button"
           disabled={onHome ? checkingIp : inspecting}
           onClick={() => onHome ? setRefresh(n => n + 1) : void runFullEnvCheck()}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-control bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-60 text-white text-[14px] font-medium transition-colors"
+          className={`inline-flex items-center gap-1.5 rounded-control bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-60 text-white font-medium transition-colors ${onHome ? "px-2.5 py-1 text-[12px]" : "px-4 py-2 text-[14px]"}`}
         >
           {(onHome ? checkingIp : inspecting) ? (
-            <Loader2 className="w-4 h-4 animate-spin" />
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
           ) : (
-            <RefreshCw className="w-4 h-4" strokeWidth={1.75} />
+            <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.75} />
           )}
           {(onHome ? checkingIp : inspecting) ? "正在检查…" : envReport || webrtcReport ? "重新检测" : "开始检查"}
         </button>
@@ -124,7 +143,7 @@ export function NetworkAuditPage({ onHome = false }: { onHome?: boolean }) {
 
       </>}
       {/* 1. 当前被认定的 IP 在哪儿（双出口对比） */}
-      <section className="space-y-3">
+      <section className="space-y-2.5">
         {!onHome && <div className="flex items-center gap-2">
           <MapPin className="w-4 h-4 text-[var(--accent)]" strokeWidth={1.75} />
           <h2 className="text-[15px] font-semibold text-ink">
@@ -132,11 +151,122 @@ export function NetworkAuditPage({ onHome = false }: { onHome?: boolean }) {
           </h2>
         </div>}
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+        {onHome ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {/* 首页极紧凑：实际出口 */}
+            <div className="rounded-control bg-sidebar/70 border border-[var(--accent)]/35 px-3 py-2 space-y-1.5">
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="font-medium text-ink-secondary">实际出口（网站认定）</span>
+                {envReport?.cloudflareCountry && (
+                  <StatusPill tone="blue" className="text-[10px] px-1.5 py-0.5">
+                    CF：{envReport.cloudflareCountry}
+                  </StatusPill>
+                )}
+              </div>
+              {checkingIp && !envReport ? (
+                <div className="py-1 flex items-center gap-1.5 text-[12px] text-ink-secondary">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />正在探测出口...
+                </div>
+              ) : envReport?.effectiveIp.reachable ? (
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0 flex-1">
+                    <span className="text-[20px] leading-none shrink-0">{envReport.effectiveIp.flag || "🌐"}</span>
+                    <div className="min-w-0">
+                      <div className="text-[13.5px] font-semibold text-ink truncate">
+                        {[
+                          envReport.effectiveIp.country,
+                          envReport.effectiveIp.region,
+                          envReport.effectiveIp.city,
+                        ]
+                          .filter(Boolean)
+                          .filter((v, idx, arr) => arr.indexOf(v) === idx)
+                          .join(" · ") || "已连接"}
+                      </div>
+                      <div className="text-[11px] text-ink-secondary truncate">
+                        {envReport.effectiveIp.isp ? `运营商：${envReport.effectiveIp.isp}` : "海外/代理出口"}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-[7px] bg-surface border border-hairline">
+                    <span className="text-[12.5px] font-semibold text-ink tabular-nums select-text">
+                      {envReport.effectiveIp.ip}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyIp(envReport.effectiveIp.ip)}
+                      aria-label="复制实际出口 IP"
+                      title="复制实际出口 IP"
+                      className="p-0.5 rounded text-ink-secondary hover:text-ink"
+                    >
+                      <Copy className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="text-[12px] text-ink-secondary truncate">
+                  {envReport?.effectiveIp.detail || "等待检测..."}
+                </div>
+              )}
+            </div>
+
+            {/* 首页极紧凑：本地宽带出口 */}
+            <div className="rounded-control bg-sidebar/70 border border-hairline px-3 py-2 space-y-1.5">
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="font-medium text-ink-secondary">本地宽带出口（网卡直连探测）</span>
+                <StatusPill tone="neutral" className="text-[10px] px-1.5 py-0.5">直连探测</StatusPill>
+              </div>
+              {checkingIp && !envReport ? (
+                <div className="py-1 flex items-center gap-1.5 text-[12px] text-ink-secondary">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />正在探测本地宽带...
+                </div>
+              ) : envReport?.domesticIp.reachable ? (
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0 flex-1">
+                    <span className="text-[20px] leading-none shrink-0">{envReport.domesticIp.flag || "🌐"}</span>
+                    <div className="min-w-0">
+                      <div className="text-[13.5px] font-semibold text-ink truncate">
+                        {[
+                          envReport.domesticIp.country,
+                          envReport.domesticIp.region,
+                          envReport.domesticIp.city,
+                        ]
+                          .filter(Boolean)
+                          .filter((v, idx, arr) => arr.indexOf(v) === idx)
+                          .join(" · ") || "归属地未知"}
+                      </div>
+                      <div className="text-[11px] text-ink-secondary truncate">
+                        {envReport.domesticIp.isp ? `运营商：${envReport.domesticIp.isp}` : "物理宽带出口"}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-[7px] bg-surface border border-hairline">
+                    <span className="text-[12.5px] font-semibold text-ink tabular-nums select-text">
+                      {envReport.domesticIp.ip}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyIp(envReport.domesticIp.ip)}
+                      aria-label="复制本地宽带 IP"
+                      title="复制本地宽带 IP"
+                      className="p-0.5 rounded text-ink-secondary hover:text-ink"
+                    >
+                      <Copy className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="text-[12px] text-ink-secondary truncate">
+                  {envReport?.domesticIp.detail || "等待检测..."}
+                </div>
+              )}
+            </div>
+          </div>
+        ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           {/* 当前实际出口（海外/网站认定的位置） */}
           <div className="hig-card p-5 space-y-3 border-[var(--accent)]/35">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[13px] font-medium text-ink-secondary">
+              <span className="text-[12.5px] font-medium text-ink-secondary">
                 当前实际出口（海外网站认定的位置）
               </span>
               {envReport?.cloudflareCountry && (
@@ -198,13 +328,13 @@ export function NetworkAuditPage({ onHome = false }: { onHome?: boolean }) {
           {/* 国内宽带直连出口 */}
           <div className="hig-card p-5 space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[13px] font-medium text-ink-secondary">
+              <span className="text-[12.5px] font-medium text-ink-secondary">
                 本地宽带出口（绑定网卡探测）
               </span>
               <StatusPill tone="neutral">直连探测</StatusPill>
             </div>
 
-            {(onHome ? checkingIp : inspecting) && !envReport ? (
+            {inspecting && !envReport ? (
               <div className="py-5 flex items-center gap-2 text-[13px] text-ink-secondary">
                 <Loader2 className="w-4 h-4 animate-spin" />
                 正在查询国内宽带位置...
@@ -253,6 +383,7 @@ export function NetworkAuditPage({ onHome = false }: { onHome?: boolean }) {
             )}
           </div>
         </div>
+        )}
       </section>
 
       {!onHome && <>

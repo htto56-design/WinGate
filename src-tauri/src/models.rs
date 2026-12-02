@@ -72,15 +72,51 @@ impl Default for ThemeMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AppFamily { Openai, Wps, Edge, Wechat, Qq, Workbuddy }
+pub enum AppFamily {
+    Openai,
+    Chrome,
+    Antigravity,
+    Wps,
+    Edge,
+    Wechat,
+    Qq,
+    Workbuddy,
+    Doubao,
+    Doubaowork,
+    Qoder,
+    #[serde(untagged)]
+    Program(#[serde(deserialize_with = "read_executable_name")] String),
+}
+
+fn read_executable_name<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let name = String::deserialize(deserializer)?.to_lowercase();
+    if name.len() <= 4 || !name.ends_with(".exe") || crate::config::synthesizer::sanitize_process_name(&name) != name {
+        return Err(serde::de::Error::custom("请输入有效的 EXE 文件名"));
+    }
+    Ok(name)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FamilyRoute { Direct, Proxy }
 
 pub type FamilyRoutes = std::collections::BTreeMap<AppFamily, FamilyRoute>;
+
+/// 默认核心软件家族路由：ChatGPT/Codex、Chrome、Antigravity 走代理；豆包、豆包工作、Qoder 默认本地直连
+pub fn default_family_routes() -> FamilyRoutes {
+    [
+        (AppFamily::Openai, FamilyRoute::Proxy),
+        (AppFamily::Chrome, FamilyRoute::Proxy),
+        (AppFamily::Antigravity, FamilyRoute::Proxy),
+        (AppFamily::Doubao, FamilyRoute::Direct),
+        (AppFamily::Doubaowork, FamilyRoute::Direct),
+        (AppFamily::Qoder, FamilyRoute::Direct),
+    ]
+    .into_iter()
+    .collect()
+}
 
 /// 用户偏好设置
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,7 +159,7 @@ pub struct AppSettings {
     pub custom_direct_path_rules: Vec<String>,
     #[serde(default)]
     pub paused_direct_processes: Vec<String>,
-    #[serde(default)]
+    #[serde(default = "default_family_routes")]
     pub family_routes: FamilyRoutes,
 }
 
@@ -152,7 +188,7 @@ impl Default for AppSettings {
             custom_direct_processes: Vec::new(),
             custom_direct_path_rules: Vec::new(),
             paused_direct_processes: Vec::new(),
-            family_routes: FamilyRoutes::new(),
+            family_routes: default_family_routes(),
         }
     }
 }
@@ -280,7 +316,7 @@ pub struct ProcessTrafficStat {
     pub services: Vec<String>,
 }
 
-/// 近 7 天每日累计流量记录（自动保存在 SQLite 历史记录中）
+/// 近 30 天每日累计流量记录（自动保存在 SQLite 历史记录中）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DailyTrafficPoint {
@@ -289,6 +325,20 @@ pub struct DailyTrafficPoint {
     pub upload_bytes: u64,
     pub download_bytes: u64,
     pub total_bytes: u64,
+}
+
+/// 近期诊断日志与报错/崩溃摘要（用于在「流量明细」及「软件设置」展示并导出）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticLogsSnapshot {
+    pub log_path: String,
+    pub crash_log_path: String,
+    pub total_lines: usize,
+    pub error_count: usize,
+    pub crash_count: usize,
+    pub recent_errors: Vec<String>,
+    pub recent_lines: Vec<String>,
+    pub crash_lines: Vec<String>,
 }
 
 /// 流量通道汇总
@@ -417,6 +467,21 @@ pub struct TelemetrySnapshot {
     /// 检测到的外部虚拟接管网卡名称（如 singbox_tun），用于在软件直连检测时如实提示用户
     #[serde(default)]
     pub conflict_tun_name: Option<String>,
+    /// 外部虚拟接管网卡所属软件的直白说明（如「v2rayN 的虚拟网卡（singbox_tun）」）
+    #[serde(default)]
+    pub conflict_tun_owner: Option<String>,
+    /// WinGate 自身创建的虚拟网卡（WinGateTakeover）是否处于活动状态
+    #[serde(default)]
+    pub wingate_tun_active: bool,
+    /// 当前检测到的上游代理软件与端口说明（如「v2rayN（127.0.0.1:10808）」）
+    #[serde(default)]
+    pub upstream_proxy_label: Option<String>,
+    #[serde(default)]
+    pub upstream_proxy_port: Option<u16>,
+    #[serde(default)]
+    pub system_proxy_enabled: bool,
+    #[serde(default)]
+    pub system_proxy_server: String,
     pub down_bps: u64,
     pub up_bps: u64,
     pub proxy_bps: u64,
@@ -624,13 +689,17 @@ pub struct ForceTakeoverStatus {
     pub physical_interface: String,
     pub detected_ports: Vec<DetectedProxyPort>,
     pub conflict_adapter: Option<String>,
+    #[serde(default)]
+    pub wingate_tun_active: bool,
+    #[serde(default)]
+    pub conflict_adapter_owner: Option<String>,
 }
 
 impl Default for ForceTakeoverStatus {
     fn default() -> Self {
         Self {
             enabled: false,
-            target_kind: "external_port".into(),
+            target_kind: "app_groups".into(),
             target_port: 10808,
             target_protocol: "auto".into(),
             target_label: "未开启".into(),
@@ -638,6 +707,8 @@ impl Default for ForceTakeoverStatus {
             physical_interface: String::new(),
             detected_ports: Vec::new(),
             conflict_adapter: None,
+            wingate_tun_active: false,
+            conflict_adapter_owner: None,
         }
     }
 }

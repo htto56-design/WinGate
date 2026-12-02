@@ -500,6 +500,7 @@ proxies:
             controller_port: ctrl_port,
             controller_secret: secret.clone(),
             personal_rules: vec![],
+            family_routes: Default::default(),
             force_tun: false,
             physical_interface: None,
             dns_port: 1053,

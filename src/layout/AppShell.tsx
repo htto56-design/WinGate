@@ -39,12 +39,14 @@ export function AppShell() {
         <main key={navTab} className="flex-1 min-w-0 overflow-y-auto bg-canvas">
           <div className="page-content">
             <CrashRecoveryBanner />
-            <header className="page-heading">
-              <div><h1>{page.title}</h1><p>{page.description}</p></div>
-              <details className="page-help"><summary><CircleHelp size={15} />功能说明</summary>
-                <p>{page.help}</p>
-              </details>
-            </header>
+            {navTab !== "home" && (
+              <header className="page-heading">
+                <div><h1>{page.title}</h1><p>{page.description}</p></div>
+                <details className="page-help"><summary><CircleHelp size={15} />功能说明</summary>
+                  <p>{page.help}</p>
+                </details>
+              </header>
+            )}
             <View />
           </div>
         </main>

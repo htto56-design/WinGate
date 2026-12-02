@@ -344,6 +344,9 @@ fn run_sampling_loop(app: AppHandle, state: Arc<AppState>, core_stats: Arc<StdMu
     let mut entry_lost = false;
     let mut cached_ext_tun: Option<String> = None;
     let mut cached_ext_tun_ips: Vec<std::net::Ipv4Addr> = Vec::new();
+    let mut cached_wingate_tun_active = false;
+    let mut cached_system_proxy_enabled = false;
+    let mut cached_system_proxy_server = String::new();
     let mut was_visible = state.window_visible.load(Ordering::Relaxed);
 
     std::thread::sleep(Duration::from_millis(100));
@@ -366,18 +369,36 @@ fn run_sampling_loop(app: AppHandle, state: Arc<AppState>, core_stats: Arc<StdMu
         let just_opened = window_open && !was_visible;
         was_visible = window_open;
 
-        // 每 5 轮（约 10 秒）检测一次系统代理与外部接管网卡
+        // 每 2 轮（约 4 秒）刷新一次外部虚拟网卡与 WinGate 虚拟网卡状态，确保切换 TUN 后秒级感知
         if window_open {
             let app_entry = state.app_proxy_entry();
             let system = sysproxy::read_system_proxy().ok();
-            let system_port = system.filter(|p| p.enabled).and_then(|p| sysproxy::local_proxy_port(&p.server));
+            cached_system_proxy_enabled = system.as_ref().is_some_and(|p| p.enabled);
+            cached_system_proxy_server = system
+                .as_ref()
+                .map(|p| p.server.trim().to_string())
+                .unwrap_or_default();
+            let system_port = system
+                .filter(|p| p.enabled)
+                .and_then(|p| sysproxy::local_proxy_port(&p.server));
             entry_lost = app_entry.is_some_and(|(entry, _)| system_port != Some(entry));
-            cached_ext_proxy_port = system_port.filter(|p| !enabled || *p != mixed_port)
-                .or_else(|| app_entry.map(|(_, upstream)| upstream));
-            if tick_counter == 1 || tick_counter % 5 == 0 || just_opened {
+            let takeover_port = {
+                let ft = state.force_takeover.lock().unwrap();
+                if ft.enabled && ft.target_kind != "wingate_sub" && ft.target_port >= 1024 {
+                    Some(ft.target_port)
+                } else {
+                    None
+                }
+            };
+            cached_ext_proxy_port = system_port
+                .filter(|p| !enabled || *p != mixed_port)
+                .or_else(|| app_entry.map(|(_, upstream)| upstream))
+                .or(takeover_port);
+            if tick_counter == 1 || tick_counter % 2 == 0 || just_opened {
                 let (tun_name, tun_ips) = LocalNetMonitor::detect_conflict_tun_ipv4s();
                 cached_ext_tun = tun_name;
                 cached_ext_tun_ips = tun_ips;
+                cached_wingate_tun_active = LocalNetMonitor::detect_wingate_tun_active();
             }
         }
 
@@ -608,9 +629,9 @@ fn run_sampling_loop(app: AppHandle, state: Arc<AppState>, core_stats: Arc<StdMu
         let mut refreshed_daily = None;
         if pending_sum >= 262_144 || (tick_counter % 5 == 0 && pending_sum > 0) {
             db_split = state.flush_pending_traffic_to_db();
-            refreshed_daily = state.db.get_recent_daily_traffic(7).ok();
+            refreshed_daily = state.db.get_recent_daily_traffic(30).ok();
         } else if tick_counter == 1 || tick_counter % 30 == 0 {
-            refreshed_daily = state.db.get_recent_daily_traffic(7).ok();
+            refreshed_daily = state.db.get_recent_daily_traffic(30).ok();
         }
 
         let snapshot = {
@@ -632,12 +653,21 @@ fn run_sampling_loop(app: AppHandle, state: Arc<AppState>, core_stats: Arc<StdMu
             }
 
             if window_open {
-                tel.active_connections = active_connections;
-                tel.top_processes = top_processes;
-                tel.channels = channels;
-                tel.proxy_apps = proxy_apps;
-                tel.direct_apps = direct_apps;
-                let mut routes = if now - core.routes_checked <= 5 { core.app_routes.clone() } else { BTreeMap::new() };
+                let detected_ports = LocalNetMonitor::detect_local_proxy_ports(&open_ports, mixed_port);
+                let conflict_tun_owner = cached_ext_tun
+                    .as_deref()
+                    .map(|tun| LocalNetMonitor::describe_tun_owner(tun, &detected_ports));
+                let (upstream_proxy_port, upstream_proxy_label) =
+                    LocalNetMonitor::resolve_upstream_proxy_info(
+                        &detected_ports,
+                        cached_ext_proxy_port,
+                    );
+
+                let mut routes = if now - core.routes_checked <= 5 {
+                    core.app_routes.clone()
+                } else {
+                    BTreeMap::new()
+                };
                 if enabled || monitor_local {
                     for (name, count) in &monitor.external_app_connections {
                         routes.entry(name.clone()).or_default().proxy += count;
@@ -645,10 +675,37 @@ fn run_sampling_loop(app: AppHandle, state: Arc<AppState>, core_stats: Arc<StdMu
                     for (name, count) in &monitor.external_tun_app_connections {
                         routes.entry(name.clone()).or_default().bypassed_by_tun += count;
                     }
+                    // 补充真实物理宽带与外部代理活跃连接数，防止未开核心时界面一直显示「等待新连接」
+                    for app in &direct_apps {
+                        let key = app.name.to_lowercase();
+                        let entry = routes.entry(key).or_default();
+                        if entry.broadband + entry.direct == 0 {
+                            entry.broadband = app.connections;
+                        }
+                    }
+                    for app in &proxy_apps {
+                        let key = app.name.to_lowercase();
+                        let entry = routes.entry(key).or_default();
+                        if entry.proxy == 0 {
+                            entry.proxy = app.connections;
+                        }
+                    }
                 }
+
+                tel.active_connections = active_connections;
+                tel.top_processes = top_processes;
+                tel.channels = channels;
+                tel.proxy_apps = proxy_apps;
+                tel.direct_apps = direct_apps;
                 tel.app_routes = routes;
                 tel.app_entry_lost = entry_lost;
                 tel.conflict_tun_name = cached_ext_tun.clone();
+                tel.conflict_tun_owner = conflict_tun_owner;
+                tel.wingate_tun_active = cached_wingate_tun_active;
+                tel.upstream_proxy_port = upstream_proxy_port;
+                tel.upstream_proxy_label = upstream_proxy_label;
+                tel.system_proxy_enabled = cached_system_proxy_enabled;
+                tel.system_proxy_server = cached_system_proxy_server.clone();
                 tel.live_flows = live_flows;
                 tel.open_ports = open_ports;
             }

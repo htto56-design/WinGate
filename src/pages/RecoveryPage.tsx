@@ -1,4 +1,5 @@
 import { CheckCircle2, LifeBuoy, Loader2, XCircle } from "lucide-react";
+import { DiagnosticLogsPanel } from "../components/DiagnosticLogsPanel";
 import { useAppStore } from "../stores/useAppStore";
 
 export function RecoveryPage() {
@@ -6,6 +7,7 @@ export function RecoveryPage() {
   const loading = useAppStore((s) => s.loading);
   const runNetworkRescue = useAppStore((s) => s.runNetworkRescue);
   return (
+      <div className="space-y-4">
       <section className="hig-card p-5 space-y-3">
         <div className="flex items-center justify-between gap-4 flex-wrap">
           <div>
@@ -50,5 +52,7 @@ export function RecoveryPage() {
           </div>
         )}
       </section>
+      <DiagnosticLogsPanel compact />
+      </div>
   );
 }

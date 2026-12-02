@@ -2,14 +2,13 @@ import {
   Activity,
   Check,
   FolderOpen,
-  Gauge,
-  Loader2,
   X,
 } from "lucide-react";
 
+import { AppRouteModeControl } from "../components/AppRouteModeControl";
 import { StatusPill } from "../components/StatusPill";
 import { useAppStore } from "../stores/useAppStore";
-import { formatBytes, formatLatency, formatSpeed } from "../utils/format";
+import { formatBytes, formatSpeed } from "../utils/format";
 
 export function RightInspector() {
   const inspector = useAppStore((s) => s.inspector);
@@ -18,8 +17,6 @@ export function RightInspector() {
   const topProcesses = useAppStore((s) => s.telemetry.topProcesses);
   const liveFlows = useAppStore((s) => s.telemetry.liveFlows);
   const openPorts = useAppStore((s) => s.telemetry.openPorts);
-  const testingNodeName = useAppStore((s) => s.loading.testingNodeName);
-  const testSingleProxy = useAppStore((s) => s.testSingleProxy);
   const selectProxy = useAppStore((s) => s.selectProxy);
 
   const open = inspector !== null;
@@ -92,19 +89,7 @@ export function RightInspector() {
                   </div>
                 </div>
 
-                <div className="pt-2 border-t border-hairline flex items-center justify-between">
-                  <span className="text-[12px] text-ink-secondary">当前响应速度</span>
-                  {(() => {
-                    const lat = formatLatency(node.latencyMs, node.tested);
-                    return (
-                      <StatusPill tone={lat.tone} dot className="tabular-nums">
-                        {lat.text}
-                      </StatusPill>
-                    );
-                  })()}
-                </div>
-
-                <div className="flex items-center justify-between text-[12px]">
+                <div className="pt-2 border-t border-hairline flex items-center justify-between text-[12px]">
                   <span className="text-ink-secondary">使用状态</span>
                   <span className="font-medium text-ink">
                     {proxies.selectedNode === node.name ? "当前正在使用" : "备用线路"}
@@ -125,20 +110,6 @@ export function RightInspector() {
                   {proxies.selectedNode === node.name
                     ? "当前已选中此线路"
                     : "切换为此地区线路"}
-                </button>
-
-                <button
-                  type="button"
-                  disabled={testingNodeName === node.name}
-                  onClick={() => void testSingleProxy(node.name)}
-                  className="w-full py-2 px-3.5 rounded-control bg-surface border border-hairline hover:bg-surface-hover text-ink text-[14px] flex items-center justify-center gap-2 transition-colors"
-                >
-                  {testingNodeName === node.name ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <Gauge className="w-4 h-4 text-ink-secondary" strokeWidth={1.5} />
-                  )}
-                  {testingNodeName === node.name ? "正在测速..." : "重新测试响应速度"}
                 </button>
               </div>
             </>
@@ -217,6 +188,16 @@ export function RightInspector() {
                   </div>
                 </div>
 
+                <div className="hig-card p-3.5 space-y-2">
+                  <div className="text-[12px] font-medium text-ink-secondary">
+                    分流去向管理
+                  </div>
+                  <AppRouteModeControl
+                    exeName={flow.processName}
+                    displayName={flow.displayName}
+                  />
+                </div>
+
                 {flow.exePath && (
                   <div className="hig-card p-3.5 space-y-1.5">
                     <div className="flex items-center gap-1.5 text-[12px] font-medium text-ink-secondary">
@@ -284,6 +265,16 @@ export function RightInspector() {
                       </span>
                     </div>
                   </div>
+                </div>
+
+                <div className="hig-card p-3.5 space-y-2">
+                  <div className="text-[12px] font-medium text-ink-secondary">
+                    分流去向管理
+                  </div>
+                  <AppRouteModeControl
+                    exeName={proc.name}
+                    displayName={proc.displayName}
+                  />
                 </div>
 
                 {proc.channels.length > 0 && (

@@ -1,6 +1,6 @@
-import { Check, Globe, Gauge, Plus, Power, QrCode, RefreshCw, Trash2 } from "lucide-react";
+import { Check, Globe, Plus, Power, QrCode, RefreshCw, Trash2 } from "lucide-react";
 import { StatusPill } from "../components/StatusPill";
-import { formatBytes, formatDateTime, formatLatency } from "../utils/format";
+import { formatBytes, formatDateTime } from "../utils/format";
 import { useAppStore } from "../stores/useAppStore";
 
 export function SubscriptionsPage() {
@@ -13,7 +13,6 @@ export function SubscriptionsPage() {
   const selectSubscription = useAppStore((s) => s.selectSubscription);
   const deleteSubscription = useAppStore((s) => s.deleteSubscription);
   const toggleGateway = useAppStore((s) => s.toggleGateway);
-  const testAllProxies = useAppStore((s) => s.testAllProxies);
   const selectProxy = useAppStore((s) => s.selectProxy);
   return (
       <section className="hig-card p-5 space-y-4">
@@ -135,18 +134,6 @@ export function SubscriptionsPage() {
                   <Power className="w-3.5 h-3.5" />
                   {gateway.enabled ? "暂停订阅代理" : "开启订阅代理"}
                 </button>
-
-                {proxies.nodes.length > 0 && (
-                  <button
-                    type="button"
-                    disabled={loading.testingAll || !gateway.enabled}
-                    onClick={() => void testAllProxies()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-control border border-hairline bg-surface hover:bg-surface-hover disabled:opacity-50 text-[12px] text-ink"
-                  >
-                    <Gauge className="w-3.5 h-3.5" />
-                    {loading.testingAll ? "测速中..." : "全部测速"}
-                  </button>
-                )}
               </div>
 
               {proxies.selectedNode && (
@@ -160,7 +147,6 @@ export function SubscriptionsPage() {
               <div className="grid grid-cols-2 gap-2 max-h-[200px] overflow-y-auto pt-1">
                 {proxies.nodes.map((node) => {
                   const selected = proxies.selectedNode === node.name;
-                  const lat = formatLatency(node.latencyMs, node.tested);
                   return (
                     <button
                       key={node.name}
@@ -181,11 +167,6 @@ export function SubscriptionsPage() {
                         </span>
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">
-                        {node.tested && (
-                          <span className="text-[11px] text-ink-secondary tabular-nums">
-                            {lat.text}
-                          </span>
-                        )}
                         {selected && (
                           <Check className="w-3.5 h-3.5 text-[var(--accent)]" />
                         )}

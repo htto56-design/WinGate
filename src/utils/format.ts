@@ -94,6 +94,21 @@ export function formatDateTime(unixSec: number): string {
   return `${d.getMonth() + 1}月${d.getDate()}日 ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+/** 格式化为精确到秒的时间（HH:mm:ss） */
+export function formatTimeWithSeconds(unixSec: number): string {
+  if (!unixSec) return "--:--:--";
+  const d = new Date(unixSec * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+/** 格式化为精确到秒的日期时间（M月D日 HH:mm:ss） */
+export function formatDateTimeWithSeconds(unixSec: number): string {
+  if (!unixSec) return "尚未更新";
+  const d = new Date(unixSec * 1000);
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${formatTimeWithSeconds(unixSec)}`;
+}
+
 /** 格式化订阅到期时间与剩余天数 */
 export function formatExpireInfo(expireSec: number | null): {
   label: string;

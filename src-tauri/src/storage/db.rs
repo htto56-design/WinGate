@@ -88,6 +88,8 @@ impl Database {
     pub fn load_settings(&self) -> Result<AppSettings> {
         let conn = self.conn.lock().expect("数据库锁异常");
         let mut settings = AppSettings::default();
+        let mut has_defaults_v2 = false;
+        let mut has_defaults_v3 = false;
         let mut stmt = conn.prepare("SELECT key, value FROM settings")?;
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -122,6 +124,8 @@ impl Database {
                 "bypass_qq" => settings.bypass_qq = v != "false",
                 "bypass_workbuddy" => settings.bypass_workbuddy = v != "false",
                 "family_routes" => settings.family_routes = serde_json::from_str(&v)?,
+                "family_routes_defaults_v2" => has_defaults_v2 = v == "1",
+                "family_routes_defaults_v3" => has_defaults_v3 = v == "1",
                 "paused_direct_processes" => {
                     settings.paused_direct_processes = serde_json::from_str(&v).unwrap_or_default();
                 }
@@ -137,6 +141,57 @@ impl Database {
                 }
                 _ => {}
             }
+        }
+        if !has_defaults_v2 {
+            for (family, route) in crate::models::default_family_routes() {
+                settings.family_routes.entry(family).or_insert(route);
+            }
+        }
+        if !has_defaults_v3 {
+            for family in [
+                crate::models::AppFamily::Doubao,
+                crate::models::AppFamily::Doubaowork,
+                crate::models::AppFamily::Qoder,
+            ] {
+                settings
+                    .family_routes
+                    .entry(family)
+                    .or_insert(crate::models::FamilyRoute::Direct);
+            }
+            let dedup_v3 = |p: &String| {
+                !matches!(
+                    p.to_lowercase().as_str(),
+                    "msedge_proxy.exe"
+                        | "msedge_pwa_launcher.exe"
+                        | "pwahelper.exe"
+                        | "microsoftedgeupdate.exe"
+                        | "workbuddyai.exe"
+                        | "workbuddy-editor-sdk-supervisor.exe"
+                        | "workbuddysharetarget.exe"
+                        | "wps.exe"
+                        | "wpscloudsvr.exe"
+                        | "promecefpluginhost.exe"
+                        | "et.exe"
+                        | "wpp.exe"
+                        | "wpspdf.exe"
+                        | "doubao.exe"
+                        | "doubao_proxy.exe"
+                        | "doubao_browser_proxy.exe"
+                        | "doubaolinkrouter.exe"
+                        | "doubaowork.exe"
+                        | "doubaowork_proxy.exe"
+                        | "doubaowork_browser_proxy.exe"
+                        | "aha_doctor.exe"
+                        | "file_utils_host.exe"
+                        | "qoder.exe"
+                        | "qoder cn.exe"
+                        | "qoder launcher.exe"
+                        | "qoder cn launcher.exe"
+                        | "appshot_bare_modifier_monitor.exe"
+                )
+            };
+            settings.custom_direct_processes.retain(dedup_v3);
+            settings.paused_direct_processes.retain(dedup_v3);
         }
         let strip_builtin_or_shared = |p: &String| {
             !matches!(
@@ -191,6 +246,8 @@ impl Database {
             ("bypass_workbuddy", settings.bypass_workbuddy.to_string()),
             ("custom_direct_processes", custom_procs_json),
             ("family_routes", serde_json::to_string(&settings.family_routes)?),
+            ("family_routes_defaults_v2", "1".to_string()),
+            ("family_routes_defaults_v3", "1".to_string()),
             ("custom_direct_path_rules", serde_json::to_string(&settings.custom_direct_path_rules)?),
             ("paused_direct_processes", serde_json::to_string(&settings.paused_direct_processes)?),
         ];
@@ -478,8 +535,11 @@ mod tests {
         assert!(settings.direct_app_whitelist_enabled);
         assert!(settings.bypass_wechat);
         assert!(settings.bypass_qq);
-        assert!(settings.family_routes.is_empty());
+        assert_eq!(settings.family_routes, crate::models::default_family_routes());
+        settings.family_routes.remove(&crate::models::AppFamily::Chrome);
+        settings.family_routes.remove(&crate::models::AppFamily::Doubao);
         settings.family_routes.insert(crate::models::AppFamily::Openai, crate::models::FamilyRoute::Proxy);
+        settings.family_routes.insert(crate::models::AppFamily::Program("cursor.exe".into()), crate::models::FamilyRoute::Proxy);
         settings.mixed_port = 7899;
         settings.theme = ThemeMode::Dark;
         assert!(settings.bypass_edge);
@@ -518,6 +578,9 @@ mod tests {
 
         let total = db.add_today_traffic("LOCAL", 1024, 2048).unwrap();
         assert_eq!(total, 3072);
+        let monthly = db.get_recent_daily_traffic(30).unwrap();
+        assert_eq!(monthly.len(), 30);
+        assert_eq!(monthly.last().unwrap().total_bytes, 3072);
         db.checkpoint_wal();
 
         drop(db);

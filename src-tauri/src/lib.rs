@@ -287,6 +287,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::app_bootstrap,
+            commands::diagnostic_logs_read,
             commands::export_diagnostic_log,
             commands::export_app_routes,
             commands::restore_app_routes,
@@ -312,6 +313,8 @@ pub fn run() {
             commands::force_takeover_status,
             commands::force_takeover_toggle,
             commands::apply_app_routes,
+            commands::apply_proxy_routes,
+            commands::pick_route_executable,
             commands::open_edge_ip_check,
             commands::ports_list,
             commands::crash_banner_dismiss,

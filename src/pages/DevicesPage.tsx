@@ -1,9 +1,10 @@
 import { useMemo, useState } from "react";
 import {
   Activity,
-  ArrowDown,
-  ArrowUp,
+  BarChart3,
   Cable,
+  Database,
+  Download,
   GitBranch,
   Loader2,
   Lock,
@@ -14,11 +15,14 @@ import {
   Wifi,
 } from "lucide-react";
 
+import { api, isTauriRuntime } from "../api/tauri";
+import { AppRouteModeControl } from "../components/AppRouteModeControl";
+import { DiagnosticLogsPanel } from "../components/DiagnosticLogsPanel";
 import { StatusPill } from "../components/StatusPill";
 import { useAppStore } from "../stores/useAppStore";
 import { formatBytes, formatSpeed } from "../utils/format";
 
-type TrafficSubTab = "channels" | "processes" | "ports" | "adapters";
+type TrafficSubTab = "channels" | "processes" | "ports" | "adapters" | "logs";
 type PortFilter = "all" | "exposed" | "in_use" | "high";
 
 function channelTone(
@@ -42,11 +46,13 @@ export function DevicesPage() {
   const refreshingPorts = useAppStore((s) => s.loading.refreshingPorts);
   const setInspector = useAppStore((s) => s.setInspector);
   const refreshOpenPorts = useAppStore((s) => s.refreshOpenPorts);
+  const pushToast = useAppStore((s) => s.pushToast);
 
   const [subTab, setSubTab] = useState<TrafficSubTab>("processes");
   const [keyword, setKeyword] = useState("");
   const [selectedChannel, setSelectedChannel] = useState<string>("all");
   const [portFilter, setPortFilter] = useState<PortFilter>("all");
+  const [exportingLog, setExportingLog] = useState(false);
 
   const filteredFlows = useMemo(() => {
     const q = keyword.trim().toLowerCase();
@@ -107,6 +113,47 @@ export function DevicesPage() {
     });
   }, [telemetry.openPorts, portFilter, keyword]);
 
+  const monthStats = useMemo(() => {
+    const days = telemetry.dailyHistory;
+    const now = new Date();
+    const monthPrefix = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+    let totalBytes = 0;
+    let downBytes = 0;
+    let upBytes = 0;
+    let currentMonthBytes = 0;
+    let activeDays = 0;
+    let peakDay = days[0] ?? null;
+
+    for (const d of days) {
+      totalBytes += d.totalBytes;
+      downBytes += d.downloadBytes;
+      upBytes += d.uploadBytes;
+      if (d.dateKey.startsWith(monthPrefix)) {
+        currentMonthBytes += d.totalBytes;
+      }
+      if (d.totalBytes > 0) {
+        activeDays += 1;
+      }
+      if (!peakDay || d.totalBytes > peakDay.totalBytes) {
+        peakDay = d;
+      }
+    }
+
+    const avgDailyBytes =
+      activeDays > 0 ? Math.round(totalBytes / activeDays) : 0;
+
+    return {
+      totalBytes,
+      downBytes,
+      upBytes,
+      currentMonthBytes,
+      activeDays,
+      avgDailyBytes,
+      peakDay,
+      dayCount: days.length || 30,
+    };
+  }, [telemetry.dailyHistory]);
+
   const maxDailyBytes = useMemo(() => {
     return Math.max(1, ...telemetry.dailyHistory.map((d) => d.totalBytes));
   }, [telemetry.dailyHistory]);
@@ -115,42 +162,62 @@ export function DevicesPage() {
     return telemetry.channels.reduce((acc, c) => acc + c.totalBps, 0);
   }, [telemetry.channels]);
 
-  return (
-    <div className="space-y-5">
+  const handleQuickExportLog = async () => {
+    if (!isTauriRuntime()) return;
+    setExportingLog(true);
+    try {
+      const path = await api.exportDiagnosticLog();
+      if (path) {
+        pushToast("success", `诊断与报错日志已导出到 ${path}`);
+      }
+    } catch (err) {
+      pushToast("error", `导出日志失败：${String(err)}`);
+    } finally {
+      setExportingLog(false);
+    }
+  };
 
-      {/* 4 项本机监控核心指标（纯展示不乱跳） */}
-      <section className="grid grid-cols-4 gap-3">
+  return (
+    <div className="space-y-4">
+      {/* 4 项本机监控核心指标（含今日 + 一个月汇总） */}
+      <section className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="hig-card p-3.5 space-y-1">
           <div className="flex items-center justify-between text-[12px] text-ink-secondary">
-            <span>今日下载</span>
-            <ArrowDown
+            <span>今日累计流量</span>
+            <Database
               className="w-3.5 h-3.5 text-[var(--accent)]"
               strokeWidth={1.5}
             />
           </div>
           <div className="text-[18px] font-semibold text-ink tabular-nums">
-            {formatBytes(telemetry.todayDownBytes)}
+            {formatBytes(telemetry.todayTotalBytes)}
           </div>
-          <div className="text-[12px] text-ink-secondary tabular-nums">
-            实时 {formatSpeed(telemetry.downBps)}
+          <div className="text-[11.5px] text-ink-secondary tabular-nums truncate">
+            ↓{formatBytes(telemetry.todayDownBytes)} · ↑
+            {formatBytes(telemetry.todayUpBytes)}
           </div>
         </div>
 
-        <div className="hig-card p-3.5 space-y-1">
+        <button
+          type="button"
+          onClick={() => setSubTab("adapters")}
+          className="hig-card p-3.5 space-y-1 text-left hover:bg-surface-hover transition-colors"
+        >
           <div className="flex items-center justify-between text-[12px] text-ink-secondary">
-            <span>今日上传</span>
-            <ArrowUp
+            <span>近 {monthStats.dayCount} 天月汇总</span>
+            <BarChart3
               className="w-3.5 h-3.5 text-[var(--status-green)]"
               strokeWidth={1.5}
             />
           </div>
           <div className="text-[18px] font-semibold text-ink tabular-nums">
-            {formatBytes(telemetry.todayUpBytes)}
+            {formatBytes(monthStats.totalBytes)}
           </div>
-          <div className="text-[12px] text-ink-secondary tabular-nums">
-            实时 {formatSpeed(telemetry.upBps)}
+          <div className="text-[11.5px] text-ink-secondary tabular-nums truncate">
+            本月 {formatBytes(monthStats.currentMonthBytes)} ·{" "}
+            {monthStats.activeDays} 天记录
           </div>
-        </div>
+        </button>
 
         <div className="hig-card p-3.5 space-y-1">
           <div className="flex items-center justify-between text-[12px] text-ink-secondary">
@@ -163,7 +230,7 @@ export function DevicesPage() {
           <div className="text-[18px] font-semibold text-ink tabular-nums">
             {telemetry.topProcesses.length} 个
           </div>
-          <div className="text-[12px] text-ink-secondary tabular-nums">
+          <div className="text-[11.5px] text-ink-secondary tabular-nums">
             {telemetry.activeConnections} 条实时连接
           </div>
         </div>
@@ -176,24 +243,25 @@ export function DevicesPage() {
           <div className="text-[18px] font-semibold text-ink tabular-nums">
             {portStats.total} 个
           </div>
-          <div className="text-[12px] text-ink-secondary tabular-nums">
+          <div className="text-[11.5px] text-ink-secondary tabular-nums">
             对外 {portStats.exposed} · 使用中 {portStats.inUse}
           </div>
         </div>
       </section>
 
-      {/* 四段式视图切换条 + 搜索框 */}
-      <div className="flex items-center justify-between gap-3 flex-wrap">
-        <div className="inline-flex items-center p-0.5 rounded-control bg-[var(--bg-control)] border border-hairline/60">
+      {/* 五段式视图切换条 + 搜索框 + 快捷导出日志 */}
+      <div className="flex items-center justify-between gap-2.5 flex-wrap">
+        <div className="inline-flex items-center p-0.5 rounded-control bg-[var(--bg-control)] border border-hairline/60 flex-wrap">
           {(
             [
-              { id: "processes", label: "联网软件" },
+              { id: "processes", label: "联网软件与管理" },
               { id: "channels", label: "实时连接与出口" },
               {
                 id: "ports",
                 label: `开放端口 (${portStats.total})`,
               },
-              { id: "adapters", label: "网卡与 7 天历史" },
+              { id: "adapters", label: "月度统计与网卡" },
+              { id: "logs", label: "日志与报错" },
             ] as Array<{ id: TrafficSubTab; label: string }>
           ).map((t) => (
             <button
@@ -203,7 +271,7 @@ export function DevicesPage() {
                 setSubTab(t.id);
                 setKeyword("");
               }}
-              className={`px-3 py-1.5 rounded-[6px] text-[13px] font-medium transition-all ${
+              className={`px-3 py-1.5 rounded-[6px] text-[12.5px] font-medium transition-all ${
                 subTab === t.id
                   ? "bg-surface text-ink shadow-[0_1px_2px_rgba(0,0,0,0.08)]"
                   : "text-ink-secondary hover:text-ink"
@@ -214,8 +282,8 @@ export function DevicesPage() {
           ))}
         </div>
 
-        {subTab !== "adapters" && (
-          <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          {subTab !== "adapters" && subTab !== "logs" && (
             <div className="relative">
               <Search
                 className="w-3.5 h-3.5 text-ink-secondary absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
@@ -232,30 +300,46 @@ export function DevicesPage() {
                     ? "搜应用、域名、服务或出口"
                     : "搜应用名、服务或出口"
                 }
-                className="w-[210px] pl-8 pr-2.5 py-1.5 rounded-control bg-sidebar border border-hairline text-[13px] text-ink placeholder:text-ink-secondary/70 focus:outline-none focus:border-[var(--accent)]"
+                className="w-[200px] pl-8 pr-2.5 py-1.5 rounded-control bg-sidebar border border-hairline text-[12.5px] text-ink placeholder:text-ink-secondary/70 focus:outline-none focus:border-[var(--accent)]"
               />
             </div>
+          )}
 
-            {subTab === "ports" && (
-              <button
-                type="button"
-                disabled={refreshingPorts}
-                onClick={() => void refreshOpenPorts()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-control border border-hairline bg-surface hover:bg-surface-hover text-[13px] text-ink transition-colors"
-              >
-                {refreshingPorts ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <RefreshCw className="w-3.5 h-3.5 text-ink-secondary" />
-                )}
-                刷新
-              </button>
-            )}
-          </div>
-        )}
+          {subTab === "ports" && (
+            <button
+              type="button"
+              disabled={refreshingPorts}
+              onClick={() => void refreshOpenPorts()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-control border border-hairline bg-surface hover:bg-surface-hover text-[12.5px] text-ink transition-colors"
+            >
+              {refreshingPorts ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="w-3.5 h-3.5 text-ink-secondary" />
+              )}
+              刷新
+            </button>
+          )}
+
+          {isTauriRuntime() && subTab !== "logs" && (
+            <button
+              type="button"
+              disabled={exportingLog}
+              onClick={() => void handleQuickExportLog()}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-control border border-hairline bg-surface hover:bg-surface-hover text-[12.5px] text-ink transition-colors disabled:opacity-50"
+            >
+              {exportingLog ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Download className="w-3.5 h-3.5 text-ink-secondary" />
+              )}
+              导出日志
+            </button>
+          )}
+        </div>
       </div>
 
-      {/* Tab 1：实时流向与出口（哪个应用 -> 哪条服务/域名 -> 走哪个出口） */}
+      {/* Tab 1：实时流向与出口（含逐项 强制本地 / 强制代理 / 不管 开关） */}
       {subTab === "channels" && (
         <div className="space-y-4">
           {!telemetry.monitoringLocal ? (
@@ -264,10 +348,9 @@ export function DevicesPage() {
             </div>
           ) : (
             <>
-              {/* 各出口通道概览卡片（点击按出口过滤下方流向明细） */}
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 {telemetry.channels.length === 0 ? (
-                  <div className="col-span-2 hig-group-box p-6 text-center text-[13px] text-ink-secondary">
+                  <div className="md:col-span-2 hig-group-box p-6 text-center text-[13px] text-ink-secondary">
                     暂无活跃连接（数据每 2 秒自动刷新）
                   </div>
                 ) : (
@@ -285,7 +368,7 @@ export function DevicesPage() {
                         onClick={() =>
                           setSelectedChannel(active ? "all" : ch.channelId)
                         }
-                        className={`hig-card p-4 text-left space-y-2 transition-colors ${
+                        className={`hig-card p-3.5 text-left space-y-2 transition-colors ${
                           active
                             ? "border-[var(--accent)] bg-[var(--accent-soft)]/35"
                             : "hover:bg-surface-hover"
@@ -318,13 +401,12 @@ export function DevicesPage() {
                 )}
               </div>
 
-              {/* 精细到「应用 + 域名/服务 + 目标地 + 精确出口 + 实时速率」的流向表 */}
               <div className="space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div className="text-[14px] font-semibold text-ink">
-                    后台实时流向明细（{filteredFlows.length}）
+                    后台实时流向明细与三态管理（{filteredFlows.length}）
                     <span className="text-[12px] font-normal text-ink-secondary ml-2">
-                      点击任意行在右侧查看完整路径与端口详情
+                      可直接切换「强制本地 / 强制代理 / 不管」，或点行查看详情
                     </span>
                   </div>
                   {selectedChannel !== "all" && (
@@ -349,22 +431,28 @@ export function DevicesPage() {
                         inspector?.kind === "flow" &&
                         inspector.flowId === flow.id;
                       return (
-                        <button
+                        <div
                           key={flow.id}
-                          type="button"
+                          role="button"
+                          tabIndex={0}
                           onClick={() =>
                             setInspector({ kind: "flow", flowId: flow.id })
                           }
-                          className={`w-full min-h-[60px] px-4 py-2.5 flex items-center justify-between gap-3 text-left transition-colors ${
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              setInspector({ kind: "flow", flowId: flow.id });
+                            }
+                          }}
+                          className={`w-full min-h-[60px] px-4 py-2.5 flex items-center justify-between gap-3 text-left transition-colors cursor-pointer ${
                             isInspected
                               ? "bg-[var(--accent-soft)]"
                               : "hover:bg-surface-hover"
                           }`}
                         >
-                          {/* 左侧：应用名 + 访问的服务/域名 + 国家归属 */}
                           <div className="min-w-0 flex-1 space-y-0.5">
                             <div className="flex items-center gap-2 min-w-0">
-                              <span className="text-[14px] font-medium text-ink truncate">
+                              <span className="text-[13.5px] font-medium text-ink truncate">
                                 {flow.displayName}
                               </span>
                               <span className="text-[12px] text-ink-secondary shrink-0">
@@ -373,46 +461,50 @@ export function DevicesPage() {
                               <span className="text-[14px] leading-none shrink-0">
                                 {flow.remoteFlag}
                               </span>
-                              <span className="text-[13px] font-medium text-ink truncate">
+                              <span className="text-[12.5px] font-medium text-ink truncate">
                                 {flow.serviceLabel}
                               </span>
-                              <span className="text-[12px] text-ink-secondary shrink-0">
+                              <span className="text-[11.5px] text-ink-secondary shrink-0">
                                 {flow.remoteCountry}
                               </span>
                             </div>
 
-                            <div className="text-[12px] text-ink-secondary truncate tabular-nums">
+                            <div className="text-[11.5px] text-ink-secondary truncate tabular-nums">
                               {flow.resolvedDomain
                                 ? `${flow.resolvedDomain} · ${flow.remoteTarget}`
                                 : flow.remoteTarget}
                               <span className="mx-1.5 opacity-50">|</span>
-                              本机 :{flow.localPort}
+                              {flow.processName} · 本机 :{flow.localPort}
                             </div>
                           </div>
 
-                          {/* 中间：精确所走出口胶囊 */}
-                          <div className="shrink-0 max-w-[230px]">
+                          <div className="flex items-center gap-2.5 shrink-0 flex-wrap justify-end">
                             <StatusPill
                               tone={channelTone(flow.channelId)}
                               dot
-                              className="max-w-full truncate"
+                              className="max-w-[190px] truncate"
                             >
                               {flow.exitLabel}
                             </StatusPill>
-                          </div>
 
-                          {/* 右侧：实时速率 + 本连接累计 */}
-                          <div className="w-[106px] text-right shrink-0 tabular-nums">
-                            <div className="text-[13px] font-medium text-ink">
-                              ↓ {formatSpeed(flow.downBps)}
-                            </div>
-                            <div className="text-[12px] text-ink-secondary">
-                              {flow.upBps > 0
-                                ? `↑ ${formatSpeed(flow.upBps)}`
-                                : `累计 ${formatBytes(flow.sessionBytes)}`}
+                            <AppRouteModeControl
+                              exeName={flow.processName}
+                              displayName={flow.displayName}
+                              compact
+                            />
+
+                            <div className="w-[92px] text-right shrink-0 tabular-nums">
+                              <div className="text-[12.5px] font-medium text-ink">
+                                ↓ {formatSpeed(flow.downBps)}
+                              </div>
+                              <div className="text-[11px] text-ink-secondary">
+                                {flow.upBps > 0
+                                  ? `↑ ${formatSpeed(flow.upBps)}`
+                                  : `累计 ${formatBytes(flow.sessionBytes)}`}
+                              </div>
                             </div>
                           </div>
-                        </button>
+                        </div>
                       );
                     })}
                   </div>
@@ -423,7 +515,7 @@ export function DevicesPage() {
         </div>
       )}
 
-      {/* Tab 2：后台联网应用全景排行（附带每个应用所走出口 + 访问的服务标签） */}
+      {/* Tab 2：后台联网应用排行 + 逐应用「强制本地 / 强制代理 / 不管」三态管理 */}
       {subTab === "processes" && (
         <div className="space-y-3">
           {filteredProcesses.length === 0 ? (
@@ -441,19 +533,26 @@ export function DevicesPage() {
                   inspector.processName === proc.name;
 
                 return (
-                  <button
+                  <div
                     key={proc.name}
-                    type="button"
+                    role="button"
+                    tabIndex={0}
                     onClick={() =>
                       setInspector({ kind: "process", processName: proc.name })
                     }
-                    className={`w-full px-4 py-3 flex items-center justify-between gap-4 text-left transition-colors ${
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setInspector({ kind: "process", processName: proc.name });
+                      }
+                    }}
+                    className={`w-full px-4 py-2.5 flex items-center justify-between gap-3 text-left transition-colors cursor-pointer ${
                       isInspected
                         ? "bg-[var(--accent-soft)]"
                         : "hover:bg-surface-hover"
                     }`}
                   >
-                    <div className="flex items-start gap-3 min-w-0 flex-1">
+                    <div className="flex items-start gap-2.5 min-w-0 flex-1">
                       <div
                         className={`w-8 h-8 rounded-control flex items-center justify-center shrink-0 mt-0.5 ${
                           totalSpeed > 0
@@ -465,28 +564,27 @@ export function DevicesPage() {
                       </div>
                       <div className="min-w-0 space-y-1">
                         <div className="flex items-center gap-2 flex-wrap">
-                          <span className="text-[14px] font-medium text-ink truncate">
+                          <span className="text-[13.5px] font-medium text-ink truncate">
                             {proc.displayName}
                           </span>
-                          <span className="text-[12px] text-ink-secondary">
+                          <span className="text-[11.5px] text-ink-secondary">
                             {proc.name} · {proc.tcpConnections} 连接
                           </span>
                         </div>
 
-                        {/* 该应用当前正在走的出口通道与服务 */}
                         <div className="flex items-center gap-1.5 flex-wrap">
                           {proc.channels.slice(0, 2).map((ch) => (
                             <span
                               key={ch}
-                              className="px-2 py-0.5 rounded-pill bg-sidebar border border-hairline text-[12px] text-ink"
+                              className="px-2 py-0.5 rounded-pill bg-sidebar border border-hairline text-[11px] text-ink"
                             >
                               出口：{ch}
                             </span>
                           ))}
-                          {proc.services.slice(0, 3).map((svc) => (
+                          {proc.services.slice(0, 2).map((svc) => (
                             <span
                               key={svc}
-                              className="px-2 py-0.5 rounded-pill bg-[var(--accent-soft)] text-[var(--accent)] text-[12px]"
+                              className="px-2 py-0.5 rounded-pill bg-[var(--accent-soft)] text-[var(--accent)] text-[11px]"
                             >
                               {svc}
                             </span>
@@ -495,26 +593,30 @@ export function DevicesPage() {
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-4 shrink-0">
-                      <div className="text-right">
-                        <div className="text-[13px] font-medium text-ink tabular-nums">
+                    <div className="flex items-center gap-3 shrink-0 flex-wrap justify-end">
+                      <AppRouteModeControl
+                        exeName={proc.name}
+                        displayName={proc.displayName}
+                        compact
+                      />
+
+                      <div className="text-right tabular-nums w-[82px]">
+                        <div className="text-[12.5px] font-medium text-ink">
                           ↓ {formatSpeed(proc.downBps)}
                         </div>
-                        <div className="text-[12px] text-ink-secondary tabular-nums">
+                        <div className="text-[11px] text-ink-secondary">
                           ↑ {formatSpeed(proc.upBps)}
                         </div>
                       </div>
 
-                      <div className="w-[82px] text-right">
-                        <div className="text-[12px] text-ink-secondary">
-                          本次累计
-                        </div>
-                        <div className="text-[13px] font-medium text-ink tabular-nums">
+                      <div className="w-[74px] text-right tabular-nums hidden sm:block">
+                        <div className="text-[11px] text-ink-secondary">本次累计</div>
+                        <div className="text-[12.5px] font-medium text-ink">
                           {formatBytes(proc.sessionBytes)}
                         </div>
                       </div>
                     </div>
-                  </button>
+                  </div>
                 );
               })}
             </div>
@@ -636,13 +738,103 @@ export function DevicesPage() {
         </div>
       )}
 
-      {/* Tab 4：本机活跃网卡与近 7 天用量趋势 */}
+      {/* Tab 4：一个月的每日流量汇总与活跃网卡 */}
       {subTab === "adapters" && (
-        <div className="space-y-5">
+        <div className="space-y-4">
+          <section className="hig-card p-4 space-y-4">
+            <div className="flex items-start justify-between gap-3 flex-wrap">
+              <div>
+                <h2 className="text-[15px] font-semibold text-ink">
+                  近 {monthStats.dayCount} 天（一个月）流量汇总
+                </h2>
+                <p className="text-[12px] text-ink-secondary mt-0.5">
+                  按自然日持续写入本地数据库 `wingate.db`，关机或更新程序不丢失
+                </p>
+              </div>
+              <div className="text-right tabular-nums">
+                <div className="text-[18px] font-semibold text-[var(--accent)]">
+                  {formatBytes(monthStats.totalBytes)}
+                </div>
+                <div className="text-[11.5px] text-ink-secondary">
+                  30 天总用量（下行 {formatBytes(monthStats.downBytes)} · 上行{" "}
+                  {formatBytes(monthStats.upBytes)}）
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 tabular-nums">
+              <div className="rounded-control bg-sidebar border border-hairline px-3 py-2">
+                <div className="text-[11px] text-ink-secondary">自然月至今</div>
+                <div className="text-[14px] font-semibold text-ink mt-0.5">
+                  {formatBytes(monthStats.currentMonthBytes)}
+                </div>
+              </div>
+              <div className="rounded-control bg-sidebar border border-hairline px-3 py-2">
+                <div className="text-[11px] text-ink-secondary">日均流量</div>
+                <div className="text-[14px] font-semibold text-ink mt-0.5">
+                  {formatBytes(monthStats.avgDailyBytes)}
+                </div>
+              </div>
+              <div className="rounded-control bg-sidebar border border-hairline px-3 py-2">
+                <div className="text-[11px] text-ink-secondary">有效统计天数</div>
+                <div className="text-[14px] font-semibold text-ink mt-0.5">
+                  {monthStats.activeDays} / {monthStats.dayCount} 天
+                </div>
+              </div>
+              <div className="rounded-control bg-sidebar border border-hairline px-3 py-2">
+                <div className="text-[11px] text-ink-secondary">单日最高峰值</div>
+                <div className="text-[14px] font-semibold text-ink mt-0.5 truncate">
+                  {monthStats.peakDay && monthStats.peakDay.totalBytes > 0
+                    ? `${formatBytes(monthStats.peakDay.totalBytes)} (${monthStats.peakDay.label})`
+                    : "暂无"}
+                </div>
+              </div>
+            </div>
+
+            {telemetry.dailyHistory.length > 0 && (
+              <div className="space-y-1.5 pt-1">
+                <div className="flex items-end gap-1 h-[126px] pt-3">
+                  {telemetry.dailyHistory.map((day, idx) => {
+                    const pct =
+                      day.totalBytes > 0
+                        ? Math.max(8, Math.round((day.totalBytes / maxDailyBytes) * 100))
+                        : 4;
+                    const isToday = idx === telemetry.dailyHistory.length - 1;
+                    return (
+                      <div
+                        key={day.dateKey}
+                        title={`${day.dateKey} (${day.label})\n总计：${formatBytes(day.totalBytes)}\n下载：${formatBytes(day.downloadBytes)}\n上传：${formatBytes(day.uploadBytes)}`}
+                        className="flex-1 h-full flex flex-col items-center justify-end gap-1 group"
+                      >
+                        <div className="w-full flex-1 flex items-end">
+                          <div
+                            className={`w-full rounded-t-[4px] transition-all duration-200 ${
+                              isToday
+                                ? "bg-[var(--accent)]"
+                                : day.totalBytes > 0
+                                ? "bg-[var(--accent)]/45 group-hover:bg-[var(--accent)]/75"
+                                : "bg-ink-secondary/15"
+                            }`}
+                            style={{ height: `${pct}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="flex items-center justify-between text-[11px] text-ink-secondary tabular-nums">
+                  <span>{telemetry.dailyHistory[0]?.dateKey}</span>
+                  <span>悬停柱条查看每天具体下载/上传明细</span>
+                  <span className="font-medium text-ink">今天</span>
+                </div>
+              </div>
+            )}
+          </section>
+
           {telemetry.adapters.length > 0 && (
-            <section className="space-y-3">
+            <section className="space-y-2.5">
               <h2 className="text-[15px] font-semibold text-ink">本机活跃网卡</h2>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 {telemetry.adapters.map((nic) => (
                   <div key={nic.id} className="hig-card p-4 space-y-2.5">
                     <div className="flex items-start justify-between gap-2">
@@ -680,72 +872,11 @@ export function DevicesPage() {
               </div>
             </section>
           )}
-
-          {telemetry.dailyHistory.length > 0 && (
-            <section className="hig-card p-5 space-y-4">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h2 className="text-[15px] font-semibold text-ink">
-                    最近 7 天本机用量
-                  </h2>
-                  <p className="text-[12px] text-ink-secondary mt-0.5">
-                    自动保存在本地，重启电脑不丢失
-                  </p>
-                </div>
-                <span className="text-[12px] text-ink-secondary tabular-nums">
-                  7 天合计{" "}
-                  {formatBytes(
-                    telemetry.dailyHistory.reduce(
-                      (acc, d) => acc + d.totalBytes,
-                      0
-                    )
-                  )}
-                </span>
-              </div>
-
-              <div className="grid grid-cols-7 gap-3 items-end h-[116px] pt-2">
-                {telemetry.dailyHistory.map((day, idx) => {
-                  const pct = Math.max(
-                    6,
-                    Math.round((day.totalBytes / maxDailyBytes) * 100)
-                  );
-                  const isToday = idx === telemetry.dailyHistory.length - 1;
-
-                  return (
-                    <div
-                      key={day.dateKey}
-                      className="h-full flex flex-col items-center justify-end gap-1.5"
-                    >
-                      <span className="text-[12px] text-ink-secondary tabular-nums">
-                        {day.totalBytes > 0 ? formatBytes(day.totalBytes) : "0"}
-                      </span>
-                      <div className="w-full max-w-[34px] flex-1 flex items-end">
-                        <div
-                          className={`w-full rounded-t-[6px] transition-all duration-300 ${
-                            isToday
-                              ? "bg-[var(--accent)]"
-                              : "bg-ink-secondary/25"
-                          }`}
-                          style={{ height: `${pct}%` }}
-                        />
-                      </div>
-                      <span
-                        className={`text-[12px] ${
-                          isToday
-                            ? "font-medium text-ink"
-                            : "text-ink-secondary"
-                        }`}
-                      >
-                        {day.label}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
-          )}
         </div>
       )}
+
+      {/* Tab 5：错误报错排查与运行日志导出 */}
+      {subTab === "logs" && <DiagnosticLogsPanel />}
     </div>
   );
 }

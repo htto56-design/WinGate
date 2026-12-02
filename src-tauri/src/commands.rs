@@ -7,10 +7,10 @@ use uuid::Uuid;
 use crate::config::parser::{fetch_or_parse_subscription_input, fetch_subscription_url};
 use crate::config::synthesizer::sanitize_domain;
 use crate::models::{
-    AppSettings, BackgroundScanReport, BootstrapPayload, ForceTakeoverStatus, GatewayMode,
-    GatewaySnapshot, HealthCheckReport, IpGeoInfo, NetworkEnvironmentReport, OpenPortInfo,
-    PersonalRule, ProxyOverview, RescueReport, SubscriptionItem, TerminateGroupResult,
-    WidgetsUninstallResult,
+    AppSettings, BackgroundScanReport, BootstrapPayload, DiagnosticLogsSnapshot,
+    ForceTakeoverStatus, GatewayMode, GatewaySnapshot, HealthCheckReport, IpGeoInfo,
+    NetworkEnvironmentReport, OpenPortInfo, PersonalRule, ProxyOverview, RescueReport,
+    SubscriptionItem, TerminateGroupResult, WidgetsUninstallResult,
 };
 use crate::refresh_tray_menu;
 use crate::state::AppState;
@@ -18,6 +18,16 @@ use crate::windows::{autostart, netmon::LocalNetMonitor, procman, rescue, securi
 
 fn map_err(err: anyhow::Error) -> String {
     err.to_string()
+}
+
+#[tauri::command]
+pub async fn diagnostic_logs_read(
+    state: State<'_, Arc<AppState>>,
+) -> Result<DiagnosticLogsSnapshot, String> {
+    let dir = state.paths.data_dir.clone();
+    tokio::task::spawn_blocking(move || crate::storage::logs::read_recent_summary(&dir, 120, 60))
+        .await
+        .map_err(|e| format!("读取诊断日志失败：{e}"))
 }
 
 #[tauri::command]
@@ -642,12 +652,51 @@ pub async fn force_takeover_toggle(
     target_port: Option<u16>,
     target_protocol: Option<String>,
 ) -> Result<BootstrapPayload, String> {
-    state
+    let res = state
         .toggle_force_takeover(enabled, target_kind, target_port, target_protocol)
-        .await
-        .map_err(map_err)?;
+        .await;
+    if let Err(ref err) = res {
+        state.append_log(&format!("[ERROR] 切换代理接管失败：{err}"));
+    } else {
+        state.append_log(if enabled {
+            "已开启代理接管"
+        } else {
+            "已关闭代理接管"
+        });
+    }
+    res.map_err(map_err)?;
     refresh_tray_menu(&app, &state);
     state.bootstrap_payload().map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn apply_proxy_routes(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    target_port: Option<u16>,
+) -> Result<BootstrapPayload, String> {
+    let res = state.apply_proxy_routes(target_port).await;
+    if let Err(ref err) = res {
+        state.append_log(&format!("[ERROR] 开启强制代理分流失败：{err}"));
+    } else {
+        state.append_log("已开启指定软件强制走代理分流");
+    }
+    res.map_err(map_err)?;
+    refresh_tray_menu(&app, &state);
+    state.bootstrap_payload().map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn pick_route_executable(window: tauri::WebviewWindow) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    tokio::task::spawn_blocking(move || {
+        let choice = window.dialog().file().set_parent(&window).set_title("选择要分流的软件")
+            .add_filter("Windows 程序", &["exe"]).blocking_pick_file();
+        let Some(choice) = choice else { return Ok(None); };
+        let path = choice.into_path().map_err(|e| e.to_string())?;
+        let name = path.file_name().and_then(|v| v.to_str()).ok_or("无法读取程序文件名")?;
+        Ok(Some(name.to_string()))
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -668,7 +717,9 @@ pub async fn crash_banner_dismiss(state: State<'_, Arc<AppState>>) -> Result<(),
 #[tauri::command]
 pub async fn settings_update(app: AppHandle, state: State<'_, Arc<AppState>>, settings: AppSettings) -> Result<AppSettings, String> {
     let _guard = state.op_lock.lock().await;
-    update_settings_locked(&app, &state, settings).await
+    update_settings_locked(&app, &state, settings).await.inspect_err(|err| {
+        state.append_log(&format!("[ERROR] 更新设置失败：{err}"));
+    })
 }
 
 async fn update_settings_locked(app: &AppHandle, state: &Arc<AppState>, mut settings: AppSettings) -> Result<AppSettings, String> {
@@ -703,7 +754,7 @@ async fn update_settings_locked(app: &AppHandle, state: &Arc<AppState>, mut sett
             .map_err(map_err)?;
     }
 
-    let need_reload = (state.group_routing_active() && settings.family_routes != prev.family_routes)
+    let need_reload = settings.family_routes != prev.family_routes
         || settings.mixed_port != prev.mixed_port
         || settings.direct_app_whitelist_enabled != prev.direct_app_whitelist_enabled
         || settings.bypass_wechat != prev.bypass_wechat

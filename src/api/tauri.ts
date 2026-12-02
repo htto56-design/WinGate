@@ -8,6 +8,7 @@ import type {
   BackgroundScanReport,
   BackgroundProcessItem,
   BootstrapPayload,
+  DiagnosticLogsSnapshot,
   ForceTakeoverStatus,
   GatewayMode,
   GatewaySnapshot,
@@ -31,6 +32,7 @@ export function isTauriRuntime(): boolean {
 
 export const api = {
   bootstrap: () => invoke<BootstrapPayload>("app_bootstrap"),
+  diagnosticLogsRead: () => invoke<DiagnosticLogsSnapshot>("diagnostic_logs_read"),
   exportDiagnosticLog: () => invoke<string | null>("export_diagnostic_log"),
 
   exportAppRoutes: () => invoke<string | null>("export_app_routes"),
@@ -88,6 +90,9 @@ export const api = {
   ipGeoLookup: (ips: string[]) => invoke<IpGeoInfo[]>("ip_geo_lookup", { ips }),
 
   openEdgeIpCheck: () => invoke<void>("open_edge_ip_check"),
+  pickRouteExecutable: () => invoke<string | null>("pick_route_executable"),
+  applyProxyRoutes: (targetPort?: number) =>
+    invoke<BootstrapPayload>("apply_proxy_routes", { targetPort: targetPort ?? null }),
   applyAppRoutes: () => invoke<BootstrapPayload>("apply_app_routes"),
 
   forceTakeoverStatus: () => invoke<ForceTakeoverStatus>("force_takeover_status"),

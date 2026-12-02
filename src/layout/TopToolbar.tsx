@@ -6,7 +6,8 @@ import { useAppStore } from "../stores/useAppStore";
 export function TopToolbar() {
   const status = useAppStore((s) => s.gateway.status);
   const isAdmin = useAppStore((s) => s.gateway.isAdmin);
-  const isTakeover = useAppStore((s) => s.forceTakeover.enabled);
+  const forceTakeover = useAppStore((s) => s.forceTakeover);
+  const isTakeover = forceTakeover.enabled;
   const minimizeToTray = useAppStore((s) => s.settings.minimizeToTray);
 
   const statusDotColor =
@@ -19,7 +20,9 @@ export function TopToolbar() {
       : "bg-ink-secondary/45";
 
   const statusText = isTakeover
-    ? "全局接管中"
+    ? forceTakeover.targetKind === "app_groups"
+      ? "WinGate 网卡分流中"
+      : "全局接管中"
     : status === "running"
     ? "代理运行中"
     : status === "starting"
