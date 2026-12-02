@@ -7,17 +7,26 @@ import {
 
 import { AppRouteModeControl } from "../components/AppRouteModeControl";
 import { StatusPill } from "../components/StatusPill";
+import { isTauriRuntime } from "../api/tauri";
 import { useAppStore } from "../stores/useAppStore";
+import {
+  displaySample,
+  resultKey,
+  useNodeMeasurements,
+} from "../stores/nodeMeasurements";
 import { formatBytes, formatSpeed } from "../utils/format";
 
 export function RightInspector() {
   const inspector = useAppStore((s) => s.inspector);
   const setInspector = useAppStore((s) => s.setInspector);
+  const subscriptions = useAppStore((s) => s.subscriptions);
   const proxies = useAppStore((s) => s.proxies);
   const topProcesses = useAppStore((s) => s.telemetry.topProcesses);
   const liveFlows = useAppStore((s) => s.telemetry.liveFlows);
   const openPorts = useAppStore((s) => s.telemetry.openPorts);
   const selectProxy = useAppStore((s) => s.selectProxy);
+  const { results, job, stopping, run: runMeasure, stop: stopMeasure } = useNodeMeasurements();
+  const activeSubId = subscriptions.find((s) => s.isActive)?.id ?? "";
 
   const open = inspector !== null;
 
@@ -96,6 +105,86 @@ export function RightInspector() {
                   </span>
                 </div>
               </div>
+
+              {(() => {
+                const nodeRes = activeSubId ? results[resultKey(activeSubId, node.name)] : undefined;
+                const activeThis = Boolean(job && job.subscription === activeSubId && job.name === node.name);
+                return (
+                  <div className="hig-card p-4 space-y-2.5 text-[12px]">
+                    <div className="flex items-center justify-between">
+                      <span className="font-medium text-ink">隔离测速结果</span>
+                      {activeThis && (
+                        <button
+                          type="button"
+                          disabled={stopping}
+                          onClick={() => void stopMeasure()}
+                          className="text-rose-500 hover:underline"
+                        >
+                          {stopping ? "停止中…" : "停止"}
+                        </button>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-3 gap-2 tabular-nums">
+                      <div className="p-2 rounded-control bg-sidebar border border-hairline">
+                        <div className="text-[10px] text-ink-secondary">TCP</div>
+                        <div className="font-medium text-ink mt-0.5">
+                          {activeThis && job?.kind === "tcp" ? "测中…" : displaySample(nodeRes?.tcp, "tcp")}
+                        </div>
+                      </div>
+                      <div className="p-2 rounded-control bg-sidebar border border-hairline">
+                        <div className="text-[10px] text-ink-secondary">真连接</div>
+                        <div className="font-medium text-ink mt-0.5">
+                          {activeThis && job?.kind === "delay" ? "测中…" : displaySample(nodeRes?.delay, "delay")}
+                        </div>
+                      </div>
+                      <div className="p-2 rounded-control bg-sidebar border border-hairline">
+                        <div className="text-[10px] text-ink-secondary">下载峰值</div>
+                        <div className="font-medium text-ink mt-0.5">
+                          {activeThis && job?.kind === "download"
+                            ? job.speed != null
+                              ? `${job.speed.toFixed(1)} MB/s`
+                              : "测中…"
+                            : displaySample(nodeRes?.download, "download")}
+                        </div>
+                      </div>
+                    </div>
+                    {(nodeRes?.tcp?.error || nodeRes?.delay?.error || nodeRes?.download?.error) && (
+                      <div className="text-[11px] text-rose-500 break-words">
+                        {nodeRes?.download?.error || nodeRes?.delay?.error || nodeRes?.tcp?.error}
+                      </div>
+                    )}
+                    <div className="grid grid-cols-3 gap-1.5 pt-0.5">
+                      <button
+                        type="button"
+                        disabled={!activeSubId || !isTauriRuntime() || Boolean(job)}
+                        onClick={() => void runMeasure(activeSubId, [node.name], "tcp")}
+                        className="py-1.5 rounded-control border border-hairline bg-surface hover:bg-surface-hover disabled:opacity-50 text-ink"
+                      >
+                        测 TCP
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!activeSubId || !isTauriRuntime() || Boolean(job)}
+                        onClick={() => void runMeasure(activeSubId, [node.name], "delay")}
+                        className="py-1.5 rounded-control border border-hairline bg-surface hover:bg-surface-hover disabled:opacity-50 text-ink"
+                      >
+                        测真连接
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!activeSubId || !isTauriRuntime() || Boolean(job)}
+                        onClick={() => void runMeasure(activeSubId, [node.name], "download")}
+                        className="py-1.5 rounded-control border border-hairline bg-surface hover:bg-surface-hover disabled:opacity-50 text-ink"
+                      >
+                        测下载
+                      </button>
+                    </div>
+                    <div className="text-[10px] text-ink-secondary">
+                      通过隔离临时内核运行，不会切换首页独立 TUN 与当前上网出口。
+                    </div>
+                  </div>
+                );
+              })()}
 
               <div className="space-y-2">
                 <button

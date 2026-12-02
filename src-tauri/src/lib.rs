@@ -160,6 +160,7 @@ pub fn run() {
     let silent_launch = std::env::args().any(|a| a == "--silent");
 
     let app = tauri::Builder::default()
+        .manage(crate::core::node_test::TestControl::default())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
@@ -301,6 +302,9 @@ pub fn run() {
             commands::subscription_select,
             commands::subscription_delete,
             commands::subscription_set_auto_update,
+            crate::core::node_test::measure_node,
+            crate::core::node_test::cancel_node_test,
+            commands::set_home_tun,
             commands::proxy_test_all,
             commands::proxy_test_one,
             commands::proxy_select,

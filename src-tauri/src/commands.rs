@@ -422,7 +422,11 @@ pub async fn proxy_select(
         group
     };
 
-    if *state.enabled.lock().unwrap() {
+    let sub_live = *state.enabled.lock().unwrap() && {
+        let ft = state.force_takeover.lock().unwrap();
+        !ft.enabled || ft.target_kind == "wingate_sub"
+    };
+    if sub_live {
         let api = state.api_client();
         api.select_proxy(&target_group, &node)
             .await
@@ -638,6 +642,17 @@ pub fn open_edge_ip_check() -> Result<(), String> {
 pub async fn apply_app_routes(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<BootstrapPayload, String> {
     state.apply_app_routes().await.inspect_err(|e| state.append_log(&format!("应用软件直连名单失败：{e}"))).map_err(map_err)?;
     state.append_log("已应用软件直连名单");
+    refresh_tray_menu(&app, &state);
+    state.bootstrap_payload().map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn set_home_tun(app: AppHandle, state: State<'_, Arc<AppState>>, enabled: bool) -> Result<BootstrapPayload, String> {
+    if let Err(err) = state.set_home_tun(enabled).await {
+        state.append_log(&format!("[ERROR] 切换独立 TUN 模式失败：{err}"));
+        return Err(map_err(err));
+    }
+    state.append_log(if enabled { "已开启独立 TUN 模式（WinGate 订阅接管）" } else { "已关闭独立 TUN 模式" });
     refresh_tray_menu(&app, &state);
     state.bootstrap_payload().map_err(map_err)
 }

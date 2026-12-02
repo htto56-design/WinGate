@@ -57,14 +57,27 @@ export function HomePage() {
   const recoveryNotice = useAppStore(s => s.gateway.recoveryNotice);
   const enabled = useAppStore((s) => s.gateway.enabled);
   const activeNodeName = useAppStore((s) => s.gateway.activeNodeName);
+  const subscriptions = useAppStore((s) => s.subscriptions);
   const forceTakeover = useAppStore((s) => s.forceTakeover);
   const telemetry = useAppStore((s) => s.telemetry);
   const takeover = forceTakeover.enabled;
   const loading = useAppStore((s) => s.loading.bootstrapping);
   const [restoreFailed, setRestoreFailed] = useState(false);
   const direct = useAppStore((s) => s.gateway.directMode);
-  const busy = useAppStore((s) => s.loading.togglingDirect || s.loading.togglingGateway || s.loading.togglingTakeover || s.loading.switchingMode);
+  const togglingHomeTun = useAppStore((s) => s.loading.togglingHomeTun);
+  const busy = useAppStore(
+    (s) =>
+      s.loading.togglingDirect ||
+      s.loading.togglingGateway ||
+      s.loading.togglingTakeover ||
+      s.loading.togglingHomeTun ||
+      s.loading.switchingMode
+  );
   const toggleDirect = useAppStore((s) => s.toggleDirect);
+  const setHomeTun = useAppStore((s) => s.setHomeTun);
+  const tunOn = takeover && forceTakeover.targetKind === "wingate_sub";
+  const externalTakeoverBlocked = takeover && forceTakeover.targetKind !== "wingate_sub";
+  const hasActiveSub = subscriptions.some((s) => s.isActive);
 
   const detectedFirst = forceTakeover.detectedPorts[0];
   const standalone = enabled && (!takeover || forceTakeover.targetKind === "wingate_sub");
@@ -176,20 +189,74 @@ export function HomePage() {
         </div>
       </section>
       <NetworkAuditPage onHome />
-      <section className="hig-card px-4 py-2 flex items-center justify-between gap-4">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2 flex-wrap">
-            <h2 className="text-[14px] font-semibold">一键直连</h2>
-            <span className="text-[12px] text-ink-secondary">
-              停止 WinGate 并关闭 Windows 系统代理；独立 TUN 或软件内代理需在对应软件中关闭。
-            </span>
+      <div className="grid grid-cols-1 min-[1080px]:grid-cols-2 gap-3">
+        <section className="hig-card px-4 py-2.5 flex items-center justify-between gap-4">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h2 className="text-[14px] font-semibold">独立 TUN 模式</h2>
+              {activeNodeName && (
+                <span className="text-[11px] px-1.5 py-0.5 rounded bg-surface border border-hairline text-ink-secondary truncate max-w-[180px]">
+                  {activeNodeName}
+                </span>
+              )}
+            </div>
+            <p className="text-[12px] text-ink-secondary mt-0.5">
+              {direct
+                ? "已开启一键直连，请先关闭后再启用独立 TUN。"
+                : externalTakeoverBlocked
+                ? "正在使用外部端口 / 软件组分流（若仅为直连名单借用，开启本开关将自动平滑切换）。"
+                : extTunOwner
+                ? `检测到 ${extTunOwner} 正在运行，开启前需先关闭原软件 TUN。`
+                : !hasActiveSub
+                ? "请先在「我的线路」启用订阅；测速仅使用隔离内核，不会切换此开关。"
+                : "直接用「我的线路」接管整机流量；节点测速与切换不会误开本开关。"}
+            </p>
           </div>
-          {direct && restoreFailed && <button type="button" disabled={busy} className="block mt-1 text-xs text-accent underline" onClick={() => void toggleDirect(false, false)}>放弃恢复原线路，保持当前网络</button>}
-        </div>
-        <div className="flex items-center gap-2 shrink-0"><span className="text-xs text-ink-secondary">{busy ? "切换中…" : direct ? "已开启" : "已关闭"}</span>
-          <ToggleSwitch checked={direct} onChange={async (next) => setRestoreFailed(!(await toggleDirect(next)) && !next)} disabled={loading || busy || !isTauriRuntime()} ariaLabel="一键直连" />
-        </div>
-      </section>
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="text-xs text-ink-secondary">
+              {togglingHomeTun ? "切换中…" : tunOn ? "已开启" : "已关闭"}
+            </span>
+            <ToggleSwitch
+              checked={tunOn}
+              onChange={(next) => void setHomeTun(next)}
+              disabled={loading || busy || direct || !isTauriRuntime()}
+              ariaLabel="独立 TUN 模式"
+            />
+          </div>
+        </section>
+
+        <section className="hig-card px-4 py-2.5 flex items-center justify-between gap-4">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h2 className="text-[14px] font-semibold">一键直连</h2>
+              <span className="text-[12px] text-ink-secondary">
+                停止 WinGate 并关闭 Windows 系统代理；独立 TUN 或软件内代理需在对应软件中关闭。
+              </span>
+            </div>
+            {direct && restoreFailed && (
+              <button
+                type="button"
+                disabled={busy}
+                className="block mt-1 text-xs text-accent underline"
+                onClick={() => void toggleDirect(false, false)}
+              >
+                放弃恢复原线路，保持当前网络
+              </button>
+            )}
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="text-xs text-ink-secondary">
+              {busy ? "切换中…" : direct ? "已开启" : "已关闭"}
+            </span>
+            <ToggleSwitch
+              checked={direct}
+              onChange={async (next) => setRestoreFailed(!(await toggleDirect(next)) && !next)}
+              disabled={loading || busy || !isTauriRuntime()}
+              ariaLabel="一键直连"
+            />
+          </div>
+        </section>
+      </div>
       <div className="grid grid-cols-1 min-[1080px]:grid-cols-2 gap-3 items-start">
         <ForceTakeoverCard />
         <DirectWhitelistCard onHome />

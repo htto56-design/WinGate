@@ -140,6 +140,7 @@ interface LoadingFlags {
   bootstrapping: boolean;
   togglingGateway: boolean;
   togglingDirect: boolean;
+  togglingHomeTun: boolean;
   switchingMode: boolean;
   importingSub: boolean;
   refreshingSubId: string | null;
@@ -232,6 +233,7 @@ interface AppStoreState {
     patch: Partial<AppSettings>,
     toastMessage?: string
   ) => Promise<boolean>;
+  setHomeTun: (enabled: boolean) => Promise<boolean>;
   setAppRouteMode: (
     exeName: string,
     mode: AppRouteMode,
@@ -260,6 +262,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     bootstrapping: true,
     togglingGateway: false,
     togglingDirect: false,
+    togglingHomeTun: false,
     switchingMode: false,
     importingSub: false,
     refreshingSubId: null,
@@ -692,6 +695,26 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       return false;
     } finally {
       set((s) => ({ loading: { ...s.loading, togglingTakeover: false } }));
+    }
+  },
+
+  setHomeTun: async (enabled) => {
+    set((s) => ({ loading: { ...s.loading, togglingHomeTun: true } }));
+    try {
+      const data = await api.setHomeTun(enabled);
+      get().applyBootstrap(data);
+      get().pushToast(
+        "success",
+        enabled
+          ? "已开启独立 TUN 模式（全局使用我的线路订阅接管）"
+          : "已关闭独立 TUN 模式"
+      );
+      return true;
+    } catch (err) {
+      get().pushToast("error", String(err));
+      return false;
+    } finally {
+      set((s) => ({ loading: { ...s.loading, togglingHomeTun: false } }));
     }
   },
 

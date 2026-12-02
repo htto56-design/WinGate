@@ -205,6 +205,7 @@ pub struct AppState {
     pub force_takeover: Mutex<ForceTakeoverStatus>,
     active_external_takeover: Mutex<Option<ActiveExternalTakeoverContext>>,
     saved_sysproxy_before_takeover: Mutex<Option<sysproxy::SystemProxyState>>,
+    home_tun_previous_mode: Mutex<Option<GatewayMode>>,
     pub op_lock: tokio::sync::Mutex<()>,
 }
 
@@ -296,6 +297,7 @@ impl AppState {
             force_takeover: Mutex::new(ForceTakeoverStatus::default()),
             active_external_takeover: Mutex::new(None),
             saved_sysproxy_before_takeover: Mutex::new(None),
+            home_tun_previous_mode: Mutex::new(None),
             op_lock: tokio::sync::Mutex::new(()),
         };
 
@@ -665,6 +667,7 @@ impl AppState {
         self.write_sentinel();
         *self.enabled.lock().unwrap() = true;
         *self.status.lock().unwrap() = CoreStatus::Running;
+        self.apply_preferred_selected_node(&api).await;
         let _ = self.sync_live_proxies_from_core().await;
         Ok(())
     }
@@ -787,6 +790,7 @@ impl AppState {
     }
 
     fn finish_stop(&self, was_takeover: bool) {
+        self.home_tun_previous_mode.lock().unwrap().take();
         self.mihomo.lock().unwrap().stop_process();
         *self.recovery_notice.lock().unwrap() = None;
         *self.enabled.lock().unwrap() = false;
@@ -872,7 +876,84 @@ impl AppState {
         ft.clone()
     }
 
-    /// 一键开启或关闭「全局网络接管 / 按软件组分流」
+    async fn apply_preferred_selected_node(&self, api: &MihomoApiClient) {
+        let (group, preferred) = {
+            let overview = self.proxies.lock().unwrap();
+            if overview.primary_group.is_empty()
+                || overview.selected_node.is_empty()
+                || !overview.nodes.iter().any(|n| n.name == overview.selected_node)
+            {
+                return;
+            }
+            (overview.primary_group.clone(), overview.selected_node.clone())
+        };
+        let _ = api.select_proxy(&group, &preferred).await;
+    }
+
+    /// 一键开启或关闭「独立 TUN 模式」
+    pub async fn set_home_tun(&self, enabled: bool) -> Result<()> {
+        let _guard = self.op_lock.lock().await;
+        self.ensure_proxy_allowed()?;
+        let ft = self.force_takeover.lock().unwrap().clone();
+        let upgrading_list_core = enabled && ft.enabled && ft.target_kind != "wingate_sub" && self.list_owns_core();
+        if ft.enabled && ft.target_kind != "wingate_sub" && !upgrading_list_core {
+            anyhow::bail!("请先关闭首页正在使用的外部端口分流");
+        }
+        if !upgrading_list_core && enabled == ft.enabled {
+            return Ok(());
+        }
+        if !enabled {
+            let previous = *self.home_tun_previous_mode.lock().unwrap();
+            self.stop_gateway_inner(true)?;
+            if let Some(mode) = previous {
+                *self.mode.lock().unwrap() = mode;
+                self.db.set_meta_value("gateway_mode", mode.as_str())?;
+                self.start_gateway_locked().await?;
+            }
+            return Ok(());
+        }
+        anyhow::ensure!(self.is_admin, "开启 TUN 需要管理员权限");
+        anyhow::ensure!(LocalNetMonitor::detect_conflict_tun_adapter().is_none(), "请先关闭 v2rayN 或其他软件的 TUN");
+        anyhow::ensure!(self.read_active_raw_subscription()?.is_some(), "请先在我的线路中选定订阅");
+
+        if upgrading_list_core {
+            let prev_ctx = self.active_external_takeover.lock().unwrap().clone();
+            self.stop_gateway_inner(true)?;
+            let result = self
+                .start_takeover_locked(Some("wingate_sub".into()), None, None, ExternalMode::Automatic)
+                .await;
+            if let Err(error) = result {
+                if let Some(ctx) = prev_ctx {
+                    let _ = self
+                        .start_takeover_locked(
+                            Some("external_port".into()),
+                            Some(ctx.target_port),
+                            Some(ctx.target_protocol),
+                            ExternalMode::AppList,
+                        )
+                        .await;
+                }
+                return Err(error);
+            }
+            self.db.set_meta_value(RESUME_APP_ROUTES, "")?;
+            *self.home_tun_previous_mode.lock().unwrap() = None;
+            return Ok(());
+        }
+
+        let previous = if *self.enabled.lock().unwrap() { Some(*self.mode.lock().unwrap()) } else { None };
+        if previous.is_some() { self.stop_gateway_inner(true)?; }
+        self.db.set_meta_value(RESUME_APP_ROUTES, "")?;
+        let result = self.start_takeover_locked(Some("wingate_sub".into()), None, None, ExternalMode::Automatic).await;
+        if let Err(error) = result {
+            if previous.is_some() {
+                self.start_gateway_locked().await.context("TUN 启动失败，恢复订阅系统代理也失败")?;
+            }
+            return Err(error);
+        }
+        *self.home_tun_previous_mode.lock().unwrap() = previous;
+        Ok(())
+    }
+
     pub async fn toggle_force_takeover(
         &self,
         enabled: bool,
@@ -1397,6 +1478,7 @@ impl AppState {
                 }
             }
             *self.active_external_takeover.lock().unwrap() = None;
+            self.apply_preferred_selected_node(&self.api_client()).await;
             let _ = self.sync_live_proxies_from_core().await;
             let active_node = self.proxies.lock().unwrap().selected_node.clone();
             {
@@ -2524,6 +2606,54 @@ mod tests {
             .family_routes
             .insert(crate::models::AppFamily::Wps, crate::models::FamilyRoute::Direct);
         assert!(state.has_direct_rules(&settings));
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn set_home_tun_guards_direct_missing_sub_and_external_takeover() -> Result<()> {
+        let paths = test_paths();
+        let data_dir = paths.data_dir.clone();
+        let state = AppState::initialize_at(paths)?;
+
+        // 1. 一键直连开启时禁止启动独立 TUN
+        let direct_marker = serde_json::json!({
+            "flags": 0,
+            "gateway_running": false,
+            "takeover": null,
+            "use_system_proxy": false,
+            "list_owned": false,
+            "previous_system_proxy": null
+        });
+        state.db.set_meta_value(DIRECT_BACKUP_KEY, &direct_marker.to_string())?;
+        let err = state.set_home_tun(true).await.unwrap_err().to_string();
+        assert!(err.contains("一键直连"), "应提示先关闭一键直连：{err}");
+        state.db.set_meta_value(DIRECT_BACKUP_KEY, "")?;
+
+        // 2. 外部端口（非 list_owned）接管开启时拒绝冲突启动
+        {
+            let mut ft = state.force_takeover.lock().unwrap();
+            ft.enabled = true;
+            ft.target_kind = "external_port".into();
+        }
+        let err = state.set_home_tun(true).await.unwrap_err().to_string();
+        assert!(err.contains("外部端口分流"), "应提示先关闭外部端口分流：{err}");
+        {
+            let mut ft = state.force_takeover.lock().unwrap();
+            ft.enabled = false;
+            ft.target_kind = "app_groups".into();
+        }
+
+        // 3. 在满足权限且无外部 TUN 冲突时，无可用订阅必须明确拦截
+        if state.is_admin && LocalNetMonitor::detect_conflict_tun_adapter().is_none() {
+            let err = state.set_home_tun(true).await.unwrap_err().to_string();
+            assert!(err.contains("选定订阅"), "缺少订阅时应拦截启动：{err}");
+        }
+
+        // 4. 独立 TUN 未开启时传 false 应幂等成功
+        state.set_home_tun(false).await?;
 
         drop(state);
         let _ = std::fs::remove_dir_all(data_dir);

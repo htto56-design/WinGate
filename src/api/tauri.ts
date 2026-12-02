@@ -44,6 +44,9 @@ export const api = {
   directToggle: (enabled: boolean, restorePrevious: boolean) =>
     invoke<BootstrapPayload>("direct_toggle", { enabled, restorePrevious }),
 
+  setHomeTun: (enabled: boolean) =>
+    invoke<BootstrapPayload>("set_home_tun", { enabled }),
+
   gatewayToggle: (enabled: boolean) =>
     invoke<GatewaySnapshot>("gateway_toggle", { enabled }),
 
