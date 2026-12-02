@@ -18,6 +18,7 @@ import type {
   PersonalRule,
   ProxyOverview,
   RescueReport,
+  RuleFileStatus,
   SubscriptionItem,
   TelemetrySnapshot,
   TerminateGroupResult,
@@ -31,6 +32,10 @@ export function isTauriRuntime(): boolean {
 export const api = {
   bootstrap: () => invoke<BootstrapPayload>("app_bootstrap"),
   exportDiagnosticLog: () => invoke<string | null>("export_diagnostic_log"),
+
+  exportAppRoutes: () => invoke<string | null>("export_app_routes"),
+  restoreAppRoutes: () => invoke<AppSettings | null>("restore_app_routes"),
+  ruleFileStatus: (checkOnline: boolean) => invoke<RuleFileStatus[]>("rule_file_status", { checkOnline }),
 
   quitAll: () => invoke<void>("app_quit_all"),
 

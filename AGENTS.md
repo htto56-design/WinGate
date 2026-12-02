@@ -15,6 +15,8 @@
 | 软件流量、网卡、端口及实际线路 | [DevicesPage.tsx](src/pages/DevicesPage.tsx)、[直连卡片](src/components/DirectWhitelistCard.tsx) | [Windows 采样](src-tauri/src/windows/netmon.rs)、[遥测和核心守护](src-tauri/src/core/telemetry.rs)、[mihomo 控制接口](src-tauri/src/core/mihomo.rs) |
 | 订阅、节点与规则生成 | [SubscriptionsPage.tsx](src/pages/SubscriptionsPage.tsx)、[导入弹窗](src/components/SubscriptionModal.tsx) | [订阅解析](src-tauri/src/config/parser.rs)、[配置生成](src-tauri/src/config/synthesizer.rs) |
 | 设置持久化与开机启动 | [SettingsPage.tsx](src/pages/SettingsPage.tsx) | [设置模型](src-tauri/src/models.rs)、[SQLite 读写](src-tauri/src/storage/db.rs)、[Windows 自启动](src-tauri/src/windows/autostart.rs) |
+| 两条线路的网页响应时间 | [出口 IP 卡片](src/pages/NetworkAuditPage.tsx) | [security.rs](src-tauri/src/windows/security.rs) 的 `fetch_cloudflare_trace` 对已有请求计时，无单独探测 |
+| 备份软件分流、手动检查规则库 | [设置页](src/pages/SettingsPage.tsx) | [备份校验与恢复](src-tauri/src/storage/backup.rs)、[规则文件比对](src-tauri/src/storage/rule_files.rs)，命令入口在 [commands.rs](src-tauri/src/commands.rs) |
 | 导出诊断日志 | [SettingsPage.tsx](src/pages/SettingsPage.tsx) 的 `exportLog` | [commands.rs](src-tauri/src/commands.rs) 的 `export_diagnostic_log` 打开保存对话框，[logs.rs](src-tauri/src/storage/logs.rs) 负责 `wingate.previous.log` / `wingate.log` 轮换写入与崩溃记录 `startup-error.log` 合并导出 |
 
 ## 从一个按钮追到 Windows

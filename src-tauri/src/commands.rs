@@ -36,6 +36,55 @@ pub async fn export_diagnostic_log(window: tauri::WebviewWindow, state: State<'_
     }).await.map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+pub async fn export_app_routes(window: tauri::WebviewWindow, state: State<'_, Arc<AppState>>) -> Result<Option<String>, String> {
+    use crate::storage::backup::RoutingBackup;
+    use tauri_plugin_dialog::DialogExt;
+    let backup = RoutingBackup::from_settings(&state.settings.lock().unwrap());
+    tokio::task::spawn_blocking(move || {
+        let selected = window.dialog().file().set_parent(&window).set_title("备份软件分流")
+            .set_file_name(format!("WinGate-软件分流-{}.json", Local::now().format("%Y%m%d-%H%M%S")))
+            .add_filter("软件分流备份", &["json"]).blocking_save_file();
+        let Some(selected) = selected else { return Ok(None); };
+        let path = selected.into_path().map_err(|e| e.to_string())?;
+        backup.save(&path).map_err(map_err)?;
+        Ok(Some(path.display().to_string()))
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn restore_app_routes(app: AppHandle, window: tauri::WebviewWindow, state: State<'_, Arc<AppState>>) -> Result<Option<AppSettings>, String> {
+    use crate::storage::backup::RoutingBackup;
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+    let backup = tokio::task::spawn_blocking(move || -> Result<Option<RoutingBackup>, String> {
+        let selected = window.dialog().file().set_parent(&window).set_title("选择软件分流备份")
+            .add_filter("软件分流备份", &["json"]).blocking_pick_file();
+        let Some(selected) = selected else { return Ok(None); };
+        let path = selected.into_path().map_err(|e| e.to_string())?;
+        let backup = RoutingBackup::load(&path).map_err(|e| format!("{e:#}"))?;
+        let confirmed = window.dialog().message(format!("用 {} 中的软件和目录规则替换当前名单？运行中的分流会随之更新。", path.display()))
+            .title("恢复软件分流").parent(&window).buttons(MessageDialogButtons::OkCancel).blocking_show();
+        Ok(confirmed.then_some(backup))
+    }).await.map_err(|e| e.to_string())??;
+    let Some(backup) = backup else { return Ok(None); };
+    let _guard = state.op_lock.lock().await;
+    let mut settings = state.settings.lock().unwrap().clone();
+    backup.apply(&mut settings);
+    update_settings_locked(&app, &state, settings).await.map(Some)
+}
+
+#[tauri::command]
+pub async fn rule_file_status(state: State<'_, Arc<AppState>>, check_online: bool) -> Result<Vec<crate::storage::rule_files::RuleFile>, String> {
+    use crate::storage::rule_files;
+    let release = if check_online {
+        Some(rule_files::latest_release().await.map_err(|e| format!("GitHub 检查失败：{e:#}"))?)
+    } else { None };
+    let runtime = state.paths.runtime_dir.clone();
+    let bundled = state.paths.resources_dir.clone();
+    tokio::task::spawn_blocking(move || rule_files::inspect(&runtime, &bundled, release.as_ref()))
+        .await.map_err(|e| e.to_string())?.map_err(map_err)
+}
+
 /// 启动/恢复主窗口时一次性拉取全部应用状态（放到阻塞线程池，避免卡住主窗口）
 #[tauri::command]
 pub async fn app_bootstrap(state: State<'_, Arc<AppState>>) -> Result<BootstrapPayload, String> {
@@ -617,12 +666,12 @@ pub async fn crash_banner_dismiss(state: State<'_, Arc<AppState>>) -> Result<(),
 }
 
 #[tauri::command]
-pub async fn settings_update(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    mut settings: AppSettings,
-) -> Result<AppSettings, String> {
+pub async fn settings_update(app: AppHandle, state: State<'_, Arc<AppState>>, settings: AppSettings) -> Result<AppSettings, String> {
     let _guard = state.op_lock.lock().await;
+    update_settings_locked(&app, &state, settings).await
+}
+
+async fn update_settings_locked(app: &AppHandle, state: &Arc<AppState>, mut settings: AppSettings) -> Result<AppSettings, String> {
     let prev = state.settings.lock().unwrap().clone();
 
     let mut cleaned_custom = Vec::new();
@@ -672,7 +721,7 @@ pub async fn settings_update(
     }
     if was_enabled != *state.enabled.lock().unwrap() {
         use tauri::Emitter;
-        refresh_tray_menu(&app, &state);
+        refresh_tray_menu(app, state);
         let _ = app.emit("wingate://state-changed", state.gateway_snapshot());
     }
     Ok(settings)

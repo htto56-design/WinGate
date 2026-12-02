@@ -195,6 +195,8 @@ export interface DnsLeakInfo {
 }
 
 export interface NetworkEnvironmentReport {
+  effectiveResponseMs: number | null;
+  domesticResponseMs: number | null;
   checkedAt: number;
   routeModeSummary: string;
   detectedSystemProxy: string | null;
@@ -410,4 +412,11 @@ export interface WidgetsUninstallResult {
   allClean: boolean;
   summary: string;
   updatedScan: BackgroundScanReport;
+}
+
+export interface RuleFileStatus {
+  name: string;
+  localModified: number | null;
+  upstreamUpdated: string | null;
+  status: "unchecked" | "missing" | "unknown" | "same" | "different";
 }

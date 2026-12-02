@@ -374,6 +374,8 @@ pub struct NetworkEnvironmentReport {
     pub detected_proxy_process: Option<String>,
     pub domestic_ip: IpGeoInfo,
     pub effective_ip: IpGeoInfo,
+    pub effective_response_ms: Option<u64>,
+    pub domestic_response_ms: Option<u64>,
     pub cloudflare_country: Option<String>,
     pub cloudflare_ip: Option<String>,
     pub dns_leak: DnsLeakInfo,

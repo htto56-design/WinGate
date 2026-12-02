@@ -5,6 +5,7 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use chrono::Local;
+#[cfg(test)]
 use uuid::Uuid;
 
 const CURRENT: &str = "wingate.log";
@@ -78,17 +79,7 @@ pub fn export(dir: &Path, dest: &Path) -> Result<()> {
         }
     }
     anyhow::ensure!(!bytes.is_empty(), "暂时没有可导出的运行日志");
-    let parent = dest.parent().context("请选择本机文件路径")?;
-    let tmp = parent.join(format!(".wingate-{}.tmp", Uuid::new_v4()));
-    let mut file = fs::File::create_new(&tmp).context("无法在所选位置创建文件")?;
-    let result = (|| -> Result<()> {
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, dest).context("无法保存日志，请检查目标文件是否被占用")
-    })();
-    if result.is_err() { let _ = fs::remove_file(tmp); }
-    result
+    super::write_atomic(dest, &bytes)
 }
 
 #[cfg(test)]

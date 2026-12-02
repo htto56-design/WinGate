@@ -1,8 +1,8 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Download, LogOut, ShieldCheck } from "lucide-react";
 import { api, isTauriRuntime } from "../api/tauri";
 import { ToggleSwitch } from "../components/ToggleSwitch";
-import type { ThemeMode } from "../types";
+import type { RuleFileStatus, ThemeMode } from "../types";
 import { useAppStore } from "../stores/useAppStore";
 
 const THEME_OPTIONS: Array<{ value: ThemeMode; label: string }> = [
@@ -11,6 +11,15 @@ const THEME_OPTIONS: Array<{ value: ThemeMode; label: string }> = [
   { value: "dark", label: "深色" },
 ];
 
+const ruleStatusText: Record<RuleFileStatus["status"], string> = {
+  unchecked: "尚未比对", missing: "本机缺少文件", unknown: "上游没有可用校验值",
+  same: "与上游一致", different: "与上游内容不同",
+};
+const ruleLabels: Record<string, string> = {
+  "country.mmdb": "IP 归属地", "geoip.dat": "IP 分流", "geosite.dat": "域名分流",
+};
+const utilityButton = "px-3.5 py-2 rounded-control border border-hairline text-[13px] font-medium disabled:opacity-50";
+
 export function SettingsPage() {
   const isAdmin = useAppStore((s) => s.gateway.isAdmin);
   const settings = useAppStore((s) => s.settings);
@@ -18,6 +27,44 @@ export function SettingsPage() {
   const quitAllProcesses = useAppStore((s) => s.quitAllProcesses);
   const pushToast = useAppStore((s) => s.pushToast);
   const [exporting, setExporting] = useState(false);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [rules, setRules] = useState<RuleFileStatus[]>([]);
+  const [ruleError, setRuleError] = useState("");
+  const [checkingRules, setCheckingRules] = useState(false);
+  const [loadingRules, setLoadingRules] = useState(true);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    api.ruleFileStatus(false).then(rows => { if (active) setRules(rows); })
+      .catch(err => { if (active) setRuleError(String(err)); })
+      .finally(() => { if (active) setLoadingRules(false); });
+    return () => { active = false; };
+  }, []);
+
+  const checkRules = async () => {
+    setCheckingRules(true);
+    setRuleError("");
+    try { setRules(await api.ruleFileStatus(true)); }
+    catch (err) { setRuleError(String(err)); }
+    finally { setCheckingRules(false); }
+  };
+  const handleBackup = async (restore: boolean) => {
+    setBackupBusy(true);
+    try {
+      if (restore) {
+        const saved = await api.restoreAppRoutes();
+        if (saved) {
+          useAppStore.setState({ settings: saved });
+          pushToast("success", "软件分流名单已恢复");
+        }
+      } else {
+        const path = await api.exportAppRoutes();
+        if (path) pushToast("success", "软件分流备份已保存到 " + path);
+      }
+    } catch (err) { pushToast("error", String(err)); }
+    finally { setBackupBusy(false); }
+  };
   const exportLog = async () => {
     setExporting(true);
     try {
@@ -127,6 +174,30 @@ export function SettingsPage() {
             </div>
           </div>
 
+          <div className="px-5 py-4 flex items-center justify-between gap-4 flex-wrap">
+            <div>
+              <h3 className="text-[14px] font-medium">软件分流备份</h3>
+              <p className="text-xs text-ink-secondary mt-1">保存常用软件开关、后台软件名单、已暂停的软件和目录规则。恢复时会替换当前分流名单。</p>
+            </div>
+            <div className="flex gap-2">
+              <button type="button" className={utilityButton} disabled={backupBusy || !isTauriRuntime()} onClick={() => void handleBackup(false)}>备份到文件</button>
+              <button type="button" className={utilityButton} disabled={backupBusy || !isTauriRuntime()} onClick={() => void handleBackup(true)}>从文件恢复</button>
+            </div>
+          </div>
+          <div className="px-5 py-4 space-y-3">
+            <div className="flex items-center justify-between gap-4 flex-wrap">
+              <div>
+                <h3 className="text-[14px] font-medium">IP 与域名规则库</h3>
+                <p className="text-xs text-ink-secondary mt-1">点击检查时才连接 GitHub，读取 MetaCubeX 的发布信息并核对本地文件，规则文件不会被替换。</p>
+              </div>
+              <button type="button" className={utilityButton} disabled={checkingRules || loadingRules || !isTauriRuntime()} onClick={() => void checkRules()}>{checkingRules ? "正在比对…" : "检查更新"}</button>
+            </div>
+            {rules.map(row => <div key={row.name} className="flex flex-wrap justify-between gap-x-3 gap-y-1 text-xs text-ink-secondary">
+              <span>{ruleLabels[row.name]} · {row.name}</span>
+              <span>{row.localModified != null && "本地修改 " + new Date(row.localModified * 1000).toLocaleDateString() + " · "}{row.upstreamUpdated && "上游更新 " + new Date(row.upstreamUpdated).toLocaleDateString() + " · "}{ruleStatusText[row.status]}</span>
+            </div>)}
+            {ruleError && <p role="status" className="text-xs text-[var(--status-red)]">{ruleError}</p>}
+          </div>
           <div className="px-5 py-4 flex items-center justify-between gap-4 flex-wrap">
             <div>
               <h3 className="text-[14px] font-medium text-ink">诊断日志</h3>
