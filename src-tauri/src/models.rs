@@ -72,6 +72,16 @@ impl Default for ThemeMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppFamily { Openai, Wps, Edge, Wechat, Qq, Workbuddy }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FamilyRoute { Direct, Proxy }
+
+pub type FamilyRoutes = std::collections::BTreeMap<AppFamily, FamilyRoute>;
+
 /// 用户偏好设置
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -113,6 +123,8 @@ pub struct AppSettings {
     pub custom_direct_path_rules: Vec<String>,
     #[serde(default)]
     pub paused_direct_processes: Vec<String>,
+    #[serde(default)]
+    pub family_routes: FamilyRoutes,
 }
 
 fn default_true() -> bool {
@@ -140,6 +152,7 @@ impl Default for AppSettings {
             custom_direct_processes: Vec::new(),
             custom_direct_path_rules: Vec::new(),
             paused_direct_processes: Vec::new(),
+            family_routes: FamilyRoutes::new(),
         }
     }
 }
@@ -374,8 +387,6 @@ pub struct NetworkEnvironmentReport {
     pub detected_proxy_process: Option<String>,
     pub domestic_ip: IpGeoInfo,
     pub effective_ip: IpGeoInfo,
-    pub effective_response_ms: Option<u64>,
-    pub domestic_response_ms: Option<u64>,
     pub cloudflare_country: Option<String>,
     pub cloudflare_ip: Option<String>,
     pub dns_leak: DnsLeakInfo,

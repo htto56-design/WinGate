@@ -282,10 +282,10 @@ impl MihomoApiClient {
     }
 
     /// 热重载运行期配置文件（不中断子进程）
-    pub async fn reload_config(&self, runtime_yaml: &Path) -> Result<()> {
+    pub async fn reload_config(&self, runtime_yaml: &Path, force: bool) -> Result<()> {
         let resp = self
             .http
-            .put(format!("{}/configs?force=true", self.base_url))
+            .put(format!("{}/configs?force={force}", self.base_url))
             .header("Authorization", self.auth_header())
             .json(&json!({ "path": runtime_yaml.to_string_lossy() }))
             .send()
@@ -409,12 +409,13 @@ impl MihomoApiClient {
         Ok(resp.json().await?)
     }
 
-    pub async fn reconnect_changed_apps(&self, changed: Option<&std::collections::HashSet<String>>) -> Result<()> {
+    pub async fn reconnect_changed_apps(&self, changed: Option<&std::collections::HashSet<String>>, patterns: &[String]) -> Result<()> {
         use futures_util::{stream, StreamExt, TryStreamExt};
         let Some(names) = changed else { self.close_all_connections().await; return Ok(()); };
-        if names.is_empty() { return Ok(()); }
+        if names.is_empty() && patterns.is_empty() { return Ok(()); }
+        let paths = regex::RegexSet::new(patterns)?;
         let connections = self.get_connections().await?.connections.unwrap_or_default();
-        stream::iter(connections.into_iter().filter(|c| names.contains(&c.process_name())))
+        stream::iter(connections.into_iter().filter(|c| names.contains(&c.process_name()) || paths.is_match(&c.metadata.process_path)))
             .map(|c| async move {
                 let response = self.http.delete(format!("{}/connections/{}", self.base_url, url_path_encode(&c.id)))
                     .header("Authorization", self.auth_header()).timeout(Duration::from_secs(2)).send().await?;
@@ -543,7 +544,7 @@ proxies:
         );
 
         // 热重载验证
-        api.reload_config(&runtime_yaml).await.unwrap();
+        api.reload_config(&runtime_yaml, true).await.unwrap();
 
         // 干净停止并确认进程退出
         ctrl.stop_process();

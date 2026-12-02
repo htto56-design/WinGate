@@ -179,7 +179,7 @@ const SHARED_RUNTIME_HOSTS: &[&str] = &[
     "extension-host.exe",
 ];
 
-const WPS_BG_EXES: &[&str] = &[
+pub(crate) const WPS_BG_EXES: &[&str] = &[
     "wpscloudsvr.exe",
     "promecefpluginhost.exe",
     "wpscenter.exe",
@@ -197,7 +197,7 @@ const WPS_BG_EXES: &[&str] = &[
     "kdocs.exe",
 ];
 
-const WPS_MAIN_EXES: &[&str] = &["wps.exe", "et.exe", "wpp.exe", "wpspdf.exe"];
+pub(crate) const WPS_MAIN_EXES: &[&str] = &["wps.exe", "et.exe", "wpp.exe", "wpspdf.exe"];
 
 const OFFICE_BG_EXES: &[&str] = &[
     "sdxhelper.exe",

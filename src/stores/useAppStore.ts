@@ -40,6 +40,7 @@ const defaultSettings: AppSettings = {
   customDirectProcesses: [],
   customDirectPathRules: [],
   pausedDirectProcesses: [],
+  familyRoutes: {},
 };
 
 const defaultGateway: GatewaySnapshot = {
@@ -657,6 +658,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   toggleForceTakeover: async (params) => {
+    const grouped = (params.enabled ? params.targetKind : get().forceTakeover.targetKind) === "app_groups";
     set((s) => ({ loading: { ...s.loading, togglingTakeover: true } }));
     try {
       const data = await api.forceTakeoverToggle(params);
@@ -664,8 +666,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       get().pushToast(
         "success",
         params.enabled
-          ? "已开启全局网络接管"
-          : "已关闭全局网络接管，网络已恢复"
+          ? (grouped ? "已开启按软件组分流" : "已开启电脑代理")
+          : (grouped ? "已关闭软件组分流，已恢复原网络设置" : "已关闭电脑代理，已恢复原网络设置")
       );
       return true;
     } catch (err) {

@@ -3,7 +3,10 @@ export type CoreStatus = "running" | "paused" | "starting" | "error";
 export type ThemeMode = "system" | "light" | "dark";
 export type NavTab = "home" | "processes" | "devices" | "proxy" | "subscriptions" | "bypass" | "audit" | "recovery" | "settings";
 
+export type AppFamily = "openai" | "wps" | "edge" | "wechat" | "qq" | "workbuddy";
+export type FamilyRoute = "proxy" | "direct";
 export interface AppSettings {
+  familyRoutes: Partial<Record<AppFamily, FamilyRoute>>;
   autoStart: boolean;
   minimizeToTray: boolean;
   theme: ThemeMode;
@@ -195,8 +198,6 @@ export interface DnsLeakInfo {
 }
 
 export interface NetworkEnvironmentReport {
-  effectiveResponseMs: number | null;
-  domesticResponseMs: number | null;
   checkedAt: number;
   routeModeSummary: string;
   detectedSystemProxy: string | null;

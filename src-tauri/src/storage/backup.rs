@@ -22,6 +22,8 @@ pub struct RoutingBackup {
     processes: Vec<String>,
     directories: Vec<String>,
     paused_processes: Vec<String>,
+    #[serde(default)]
+    family_routes: Option<crate::models::FamilyRoutes>,
 }
 
 impl RoutingBackup {
@@ -37,6 +39,7 @@ impl RoutingBackup {
             processes: s.custom_direct_processes.clone(),
             directories: s.custom_direct_path_rules.clone(),
             paused_processes: s.paused_direct_processes.clone(),
+            family_routes: Some(s.family_routes.clone()),
         }
     }
 
@@ -89,6 +92,7 @@ impl RoutingBackup {
         settings.custom_direct_processes = self.processes;
         settings.custom_direct_path_rules = self.directories;
         settings.paused_direct_processes = self.paused_processes;
+        if let Some(routes) = self.family_routes { settings.family_routes = routes; }
     }
 }
 
@@ -100,6 +104,7 @@ mod tests {
     fn restore_only_routing_and_reject_invalid_backups() -> Result<()> {
         let file = std::env::temp_dir().join(format!("wingate-{}.json", uuid::Uuid::new_v4()));
         let original = AppSettings {
+            family_routes: [(crate::models::AppFamily::Openai, crate::models::FamilyRoute::Proxy)].into_iter().collect(),
             bypass_edge: false,
             custom_direct_processes: vec!["Reader.exe".into()],
             paused_direct_processes: vec!["Paused.exe".into()],
@@ -118,6 +123,11 @@ mod tests {
             serde_json::to_value(RoutingBackup::from_settings(&restored))?,
             serde_json::to_value(&backup)?
         );
+        let mut legacy = serde_json::to_value(&backup)?;
+        legacy.as_object_mut().unwrap().remove("familyRoutes");
+        std::fs::write(&file, serde_json::to_vec(&legacy)?)?;
+        RoutingBackup::load(&file)?.apply(&mut restored);
+        assert_eq!(restored.family_routes, original.family_routes);
         backup.version = 2;
         backup.save(&file)?;
         assert!(RoutingBackup::load(&file).is_err());

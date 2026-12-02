@@ -62,7 +62,7 @@ pub async fn restore_app_routes(app: AppHandle, window: tauri::WebviewWindow, st
         let Some(selected) = selected else { return Ok(None); };
         let path = selected.into_path().map_err(|e| e.to_string())?;
         let backup = RoutingBackup::load(&path).map_err(|e| format!("{e:#}"))?;
-        let confirmed = window.dialog().message(format!("用 {} 中的软件和目录规则替换当前名单？运行中的分流会随之更新。", path.display()))
+        let confirmed = window.dialog().message(format!("用 {} 中的软件组线路、软件和目录规则恢复分流设置？运行中的分流会随之更新。", path.display()))
             .title("恢复软件分流").parent(&window).buttons(MessageDialogButtons::OkCancel).blocking_show();
         Ok(confirmed.then_some(backup))
     }).await.map_err(|e| e.to_string())??;
@@ -548,7 +548,7 @@ pub async fn network_env_inspect(
             .unwrap_or_default();
     }
     let started = std::time::Instant::now();
-    let probe_gateway = running && state.app_proxy_entry().is_none_or(|(entry, _)| {
+    let probe_gateway = running && !state.group_routing_active() && state.app_proxy_entry().is_none_or(|(entry, _)| {
         crate::windows::sysproxy::read_system_proxy().ok().is_some_and(|proxy|
             proxy.enabled && crate::windows::sysproxy::local_proxy_port(&proxy.server) == Some(entry))
     });
@@ -703,7 +703,8 @@ async fn update_settings_locked(app: &AppHandle, state: &Arc<AppState>, mut sett
             .map_err(map_err)?;
     }
 
-    let need_reload = settings.mixed_port != prev.mixed_port
+    let need_reload = (state.group_routing_active() && settings.family_routes != prev.family_routes)
+        || settings.mixed_port != prev.mixed_port
         || settings.direct_app_whitelist_enabled != prev.direct_app_whitelist_enabled
         || settings.bypass_wechat != prev.bypass_wechat
         || settings.bypass_edge != prev.bypass_edge

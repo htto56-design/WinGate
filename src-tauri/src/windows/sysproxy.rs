@@ -69,7 +69,11 @@ fn write_connection(flags: u32, server: &str, bypass: &str) -> Result<()> {
 fn write_connection(_: u32, _: &str, _: &str) -> Result<()> { anyhow::bail!("需要 Windows") }
 
 pub fn claim_app_proxy(port: u16) -> Result<()> {
-    write_connection(3, &format_local_proxy_server(port), DEFAULT_PROXY_OVERRIDE)?;
+    claim_app_proxy_with_bypass(port, DEFAULT_PROXY_OVERRIDE)
+}
+
+pub fn claim_app_proxy_with_bypass(port: u16, bypass: &str) -> Result<()> {
+    write_connection(3, &format_local_proxy_server(port), bypass)?;
     let current = read_system_proxy()?;
     anyhow::ensure!(current.enabled && local_proxy_port(&current.server) == Some(port)
         && connection_flags(None)? & 15 == 3, "Windows 代理入口没有切换成功，请检查其他代理软件是否正在改写设置");

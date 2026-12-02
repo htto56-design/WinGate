@@ -193,9 +193,6 @@ export function NetworkAuditPage({ onHome = false }: { onHome?: boolean }) {
                 {envReport?.effectiveIp.detail || "等待检测..."}
               </div>
             )}
-            {envReport && <p className="text-xs text-ink-secondary" title="复用本次 IP 查询，包含建连、服务端处理和接收响应的时间。">
-              到 Cloudflare 的网页响应时间 · <span className="font-medium tabular-nums">{envReport.effectiveResponseMs == null ? "本次未测得" : envReport.effectiveResponseMs + " ms"}</span>
-            </p>}
           </div>
 
           {/* 国内宽带直连出口 */}
@@ -254,9 +251,6 @@ export function NetworkAuditPage({ onHome = false }: { onHome?: boolean }) {
                 {envReport?.domesticIp.detail || "等待检测..."}
               </div>
             )}
-            {envReport && <p className="text-xs text-ink-secondary" title="复用本次 IP 查询，包含建连、服务端处理和接收响应的时间。">
-              到 Cloudflare 的网页响应时间 · <span className="font-medium tabular-nums">{envReport.domesticResponseMs == null ? "本次未测得" : envReport.domesticResponseMs + " ms"}</span>
-            </p>}
           </div>
         </div>
       </section>

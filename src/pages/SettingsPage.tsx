@@ -177,7 +177,7 @@ export function SettingsPage() {
           <div className="px-5 py-4 flex items-center justify-between gap-4 flex-wrap">
             <div>
               <h3 className="text-[14px] font-medium">软件分流备份</h3>
-              <p className="text-xs text-ink-secondary mt-1">保存常用软件开关、后台软件名单、已暂停的软件和目录规则。恢复时会替换当前分流名单。</p>
+              <p className="text-xs text-ink-secondary mt-1">保存软件组线路、常用软件开关、后台软件名单、已暂停的软件和目录规则。恢复时会替换当前分流名单。</p>
             </div>
             <div className="flex gap-2">
               <button type="button" className={utilityButton} disabled={backupBusy || !isTauriRuntime()} onClick={() => void handleBackup(false)}>备份到文件</button>

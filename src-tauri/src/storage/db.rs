@@ -121,6 +121,7 @@ impl Database {
                 "bypass_edge" => settings.bypass_edge = v != "false",
                 "bypass_qq" => settings.bypass_qq = v != "false",
                 "bypass_workbuddy" => settings.bypass_workbuddy = v != "false",
+                "family_routes" => settings.family_routes = serde_json::from_str(&v)?,
                 "paused_direct_processes" => {
                     settings.paused_direct_processes = serde_json::from_str(&v).unwrap_or_default();
                 }
@@ -189,6 +190,7 @@ impl Database {
             ("bypass_qq", settings.bypass_qq.to_string()),
             ("bypass_workbuddy", settings.bypass_workbuddy.to_string()),
             ("custom_direct_processes", custom_procs_json),
+            ("family_routes", serde_json::to_string(&settings.family_routes)?),
             ("custom_direct_path_rules", serde_json::to_string(&settings.custom_direct_path_rules)?),
             ("paused_direct_processes", serde_json::to_string(&settings.paused_direct_processes)?),
         ];
@@ -476,6 +478,8 @@ mod tests {
         assert!(settings.direct_app_whitelist_enabled);
         assert!(settings.bypass_wechat);
         assert!(settings.bypass_qq);
+        assert!(settings.family_routes.is_empty());
+        settings.family_routes.insert(crate::models::AppFamily::Openai, crate::models::FamilyRoute::Proxy);
         settings.mixed_port = 7899;
         settings.theme = ThemeMode::Dark;
         assert!(settings.bypass_edge);
@@ -489,6 +493,7 @@ mod tests {
         db.save_settings(&settings).unwrap();
 
         let reloaded = db.load_settings().unwrap();
+        assert_eq!(reloaded.family_routes, settings.family_routes);
         assert_eq!(reloaded.mixed_port, 7899);
         assert_eq!(reloaded.theme, ThemeMode::Dark);
         assert!(reloaded.direct_app_whitelist_enabled);

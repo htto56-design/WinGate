@@ -101,6 +101,7 @@ impl AppPaths {
 /// 正在运行的外部代理端口强制接管上下文（用于白名单实时热重载，无需中断接管）
 #[derive(Debug, Clone)]
 struct ActiveExternalTakeoverContext {
+    group_windows_proxy: bool,
     list_owned: bool,
     use_system_proxy: bool,
     target_port: u16,
@@ -526,7 +527,7 @@ impl AppState {
         let is_running = *self.enabled.lock().unwrap() && self.mihomo.lock().unwrap().is_alive();
         if is_running {
             let api = self.api_client();
-            api.reload_config(&committed_path).await?;
+            api.reload_config(&committed_path, true).await?;
             let _ = self.sync_live_proxies_from_core().await;
         }
         Ok(())
@@ -651,7 +652,7 @@ impl AppState {
             None => {
                 let saved = self.saved_sysproxy_before_takeover.lock().unwrap().clone();
                 let was_takeover = self.force_takeover.lock().unwrap().enabled;
-                let tun = was_takeover && self.app_proxy_entry().is_none();
+                let tun = was_takeover && !self.group_routing_active() && self.app_proxy_entry().is_none();
                 match restore(saved, self.active_mixed_port(), tun) {
                     Ok(route) => {
                         self.finish_stop(was_takeover);
@@ -690,7 +691,7 @@ impl AppState {
         let was_takeover = self.force_takeover.lock().unwrap().enabled;
         if restore_proxy && (was_enabled || was_takeover) {
             let previous = self.saved_sysproxy_before_takeover.lock().unwrap().clone();
-            let managed_tun = was_takeover && self.app_proxy_entry().is_none();
+            let managed_tun = was_takeover && !self.group_routing_active() && self.app_proxy_entry().is_none();
             sysproxy::restore_on_stop(previous, self.active_mixed_port(), managed_tun)?;
         }
         self.finish_stop(was_takeover);
@@ -794,13 +795,21 @@ impl AppState {
         }
 
         self.ensure_proxy_allowed()?;
+        if target_kind.as_deref() == Some("app_groups") && *self.enabled.lock().unwrap() {
+            anyhow::bail!("请先关闭当前 WinGate 代理，再开启按软件组分流");
+        }
         self.db.set_meta_value(RESUME_APP_ROUTES, "")?;
         self.start_takeover_locked(target_kind, target_port, target_protocol, ExternalMode::Automatic).await
     }
 
     pub fn app_proxy_entry(&self) -> Option<(u16, u16)> {
-        self.active_external_takeover.lock().unwrap().as_ref().filter(|ctx| ctx.use_system_proxy)
+        self.active_external_takeover.lock().unwrap().as_ref().filter(|ctx| ctx.use_system_proxy || ctx.group_windows_proxy)
             .map(|ctx| (ctx.mixed_port, ctx.target_port))
+    }
+
+    pub fn group_routing_active(&self) -> bool {
+        let ft = self.force_takeover.lock().unwrap();
+        ft.enabled && ft.target_kind == "app_groups"
     }
 
     fn list_owns_core(&self) -> bool {
@@ -813,22 +822,34 @@ impl AppState {
         let previous = std::mem::replace(&mut *self.settings.lock().unwrap(), settings.clone());
         if !reload { return Ok(()); }
         let names = |s: &AppSettings| s.active_direct_apps().into_iter().map(|n| n.to_lowercase()).collect::<std::collections::HashSet<_>>();
-        let changed = (previous.mixed_port == settings.mixed_port
+        let mut changed = (previous.mixed_port == settings.mixed_port
             && previous.custom_direct_path_rules == settings.custom_direct_path_rules)
-            .then(|| names(&previous).symmetric_difference(&names(settings)).cloned().collect());
+            .then(|| names(&previous).symmetric_difference(&names(settings)).cloned().collect::<std::collections::HashSet<_>>());
+        let mut patterns = Vec::new();
+        if self.group_routing_active() {
+            if let Some(names) = &mut changed {
+                let families: std::collections::BTreeSet<_> = previous.family_routes.keys().chain(settings.family_routes.keys()).collect();
+                for family in families {
+                    if previous.family_routes.get(family) != settings.family_routes.get(family) {
+                        names.extend(family.process_names().iter().map(|name| name.to_lowercase()));
+                        patterns.extend(family.path_patterns());
+                    }
+                }
+            }
+        }
         let result = if self.list_owns_core()
             && settings.active_direct_apps().is_empty()
             && self.active_direct_path_rules(settings).is_empty()
         {
             self.stop_gateway_inner(true)
         } else {
-            self.apply_runtime_policy_change(changed.as_ref()).await
+            self.apply_runtime_policy_change(changed.as_ref(), &patterns).await
         };
         if let Err(err) = result {
             self.append_log(&format!("切换分流设置失败：{err}"));
             *self.settings.lock().unwrap() = previous.clone();
             self.db.save_settings(&previous).context("写回原设置失败")?;
-            self.apply_runtime_policy_change(changed.as_ref()).await.context("恢复原分流规则失败")?;
+            self.apply_runtime_policy_change(changed.as_ref(), &patterns).await.context("恢复原分流规则失败")?;
             return Err(err);
         }
         self.append_log(&format!("分流设置已更新：Edge 直连规则={}，生效名单中的程序数={}，目录规则数={}，WinGate 代理运行={}",
@@ -994,12 +1015,15 @@ impl AppState {
     pub fn repair_app_entry_if_replaced(&self) -> Result<()> {
         let Ok(_guard) = self.op_lock.try_lock() else { return Ok(()); };
         if self.is_explicit_exit() || !*self.enabled.lock().unwrap()
-            || !self.settings.lock().unwrap().direct_app_whitelist_enabled { return Ok(()); }
+            || (!self.group_routing_active() && !self.settings.lock().unwrap().direct_app_whitelist_enabled) { return Ok(()); }
         let Some((entry, upstream)) = self.app_proxy_entry() else { return Ok(()); };
         let proxy = sysproxy::read_system_proxy()?;
         // Only recover the exact upstream this session attached to; a new VPN or proxy needs a fresh choice.
         if proxy.enabled && sysproxy::local_proxy_port(&proxy.server) == Some(upstream) {
-            sysproxy::claim_app_proxy(entry)?;
+            if self.group_routing_active() {
+                let bypass = self.saved_sysproxy_before_takeover.lock().unwrap().as_ref().map(|p| p.override_list.clone()).unwrap_or_default();
+                sysproxy::claim_app_proxy_with_bypass(entry, &bypass)?;
+            } else { sysproxy::claim_app_proxy(entry)?; }
             self.append_log("原代理重新占用了 Windows 入口，已恢复直连名单分流");
         }
         Ok(())
@@ -1036,6 +1060,8 @@ impl AppState {
         &self, target_kind: Option<String>, target_port: Option<u16>, target_protocol: Option<String>, external_mode: ExternalMode,
     ) -> Result<ForceTakeoverStatus> {
         let kind = target_kind.unwrap_or_else(|| self.force_takeover.lock().unwrap().target_kind.clone());
+        anyhow::ensure!(matches!(kind.as_str(), "app_groups" | "external_port" | "wingate_sub"), "未知的代理来源");
+        let grouped = kind == "app_groups";
         let conflict = LocalNetMonitor::detect_conflict_tun_adapter();
         let use_system_proxy = kind == "external_port" && (external_mode != ExternalMode::Automatic || conflict.is_some());
         if !use_system_proxy && !self.is_admin {
@@ -1071,6 +1097,11 @@ impl AppState {
             original_proxy.enabled = false;
             original_proxy.server.clear();
             original_proxy.flags = Some(flags & !2);
+        }
+        let group_windows_proxy = grouped && (original_proxy.enabled || external_mode == ExternalMode::SystemProxy);
+        if grouped && original_proxy.enabled {
+            anyhow::ensure!(sysproxy::local_proxy_port(&original_proxy.server) == Some(port),
+                "Windows 正在使用其他代理。请选择当前 v2rayN 的本机端口，或先关闭 Windows 手动代理。");
         }
         let iface_opt = if physical_iface.is_empty() {
             None
@@ -1142,7 +1173,7 @@ impl AppState {
                 *self.status.lock().unwrap() = CoreStatus::Paused;
                 return Err(anyhow!("请输入有效的代理端口号（1024–65535）"));
             }
-            if port == mixed_port && !use_system_proxy {
+            if port == mixed_port && !use_system_proxy && !grouped {
                 *self.status.lock().unwrap() = CoreStatus::Paused;
                 return Err(anyhow!(
                     "目标端口不能与本软件自身端口 {} 相同，请填写其他代理软件的端口（如 10808）",
@@ -1181,6 +1212,7 @@ impl AppState {
             let direct_path_rules = self.active_direct_path_rules(&settings);
 
             let yaml = synthesize_force_port_takeover_yaml(&ForcePortTakeoverParams {
+                family_routes: grouped.then(|| settings.family_routes.clone()),
                 use_system_proxy,
                 target_port: port,
                 target_protocol: detected_proto.clone(),
@@ -1227,6 +1259,7 @@ impl AppState {
             }
 
             *self.active_external_takeover.lock().unwrap() = Some(ActiveExternalTakeoverContext {
+                group_windows_proxy,
                 list_owned: external_mode == ExternalMode::AppList,
                 use_system_proxy,
                 target_port: port,
@@ -1240,19 +1273,26 @@ impl AppState {
             {
                 let mut ft = self.force_takeover.lock().unwrap();
                 ft.enabled = true;
-                ft.target_kind = "external_port".into();
+                ft.target_kind = kind.clone();
                 ft.target_port = port;
                 ft.target_protocol = detected_proto.clone();
                 ft.physical_interface = physical_iface;
-                ft.target_label = if use_system_proxy {
+                ft.target_label = if grouped {
+                    format!("软件组分流 · {owner_display}（端口 {port}）")
+                } else if use_system_proxy {
                     format!("系统代理分流 · {owner_display}（端口 {port}）")
                 } else { format!("转发至 {owner_display}（端口 {port}）") };
             }
         }
 
         // 外部 TUN 保持运行。让遵循系统代理的软件先经过 WinGate，名单按物理网卡直出。
+        let bypass = original_proxy.override_list.clone();
         *self.saved_sysproxy_before_takeover.lock().unwrap() = Some(original_proxy);
-        let proxy_change = if use_system_proxy {
+        let proxy_change = if group_windows_proxy {
+            sysproxy::claim_app_proxy_with_bypass(self.active_mixed_port(), &bypass)
+        } else if grouped {
+            Ok(()) // Direct sockets enter through TUN; a machine without a manual proxy needs no WinINet changes.
+        } else if use_system_proxy {
             let entry = self.active_external_takeover.lock().unwrap().as_ref().unwrap().mixed_port;
             sysproxy::claim_app_proxy(entry)
         } else {
@@ -1272,12 +1312,12 @@ impl AppState {
 
     /// 运行中修改白名单或端口时实时热重载
     // 调用方在保存设置、重载与回滚期间持有 op_lock。
-    async fn apply_runtime_policy_change(&self, changed: Option<&std::collections::HashSet<String>>) -> Result<()> {
+    async fn apply_runtime_policy_change(&self, changed: Option<&std::collections::HashSet<String>>, patterns: &[String]) -> Result<()> {
 
         let is_running = *self.enabled.lock().unwrap() && self.mihomo.lock().unwrap().is_alive();
         let ext_ctx = {
             let ft = self.force_takeover.lock().unwrap();
-            if ft.enabled && ft.target_kind == "external_port" {
+            if ft.enabled && matches!(ft.target_kind.as_str(), "external_port" | "app_groups") {
                 self.active_external_takeover.lock().unwrap().clone()
             } else {
                 None
@@ -1294,6 +1334,7 @@ impl AppState {
                 let direct_whitelist = settings.active_direct_apps();
                 let direct_path_rules = self.active_direct_path_rules(&settings);
                 let yaml = synthesize_force_port_takeover_yaml(&ForcePortTakeoverParams {
+                    family_routes: self.group_routing_active().then(|| settings.family_routes.clone()),
                     use_system_proxy: ctx.use_system_proxy,
                     target_port: ctx.target_port,
                     target_protocol: ctx.target_protocol,
@@ -1316,7 +1357,10 @@ impl AppState {
                     &yaml,
                 )?;
                 let api = self.api_client();
-                if api.reload_config(&runtime_yaml).await.is_err() {
+                let grouped = self.group_routing_active();
+                if grouped {
+                    api.reload_config(&runtime_yaml, false).await?;
+                } else if api.reload_config(&runtime_yaml, true).await.is_err() {
                     self.mihomo.lock().unwrap().spawn_process(
                         &self.paths.mihomo_bin,
                         &self.paths.runtime_dir,
@@ -1324,15 +1368,15 @@ impl AppState {
                     )?;
                     api.wait_until_ready(Duration::from_secs(5)).await?;
                 }
-                api.reconnect_changed_apps(changed).await?;
-                let _ = rescue::flush_system_dns();
+                api.reconnect_changed_apps(changed, patterns).await?;
+                if !grouped { let _ = rescue::flush_system_dns(); }
                 return Ok(());
             }
 
             if self.read_active_raw_subscription()?.is_some() {
                 self.rebuild_and_apply_config(None).await?;
                 let api = self.api_client();
-                api.reconnect_changed_apps(changed).await?;
+                api.reconnect_changed_apps(changed, patterns).await?;
                 if self.force_takeover.lock().unwrap().enabled {
                     let _ = rescue::flush_system_dns();
                 }
@@ -1439,7 +1483,7 @@ impl AppState {
                 let currently_enabled = *self.enabled.lock().unwrap();
                 let in_external_takeover = {
                     let ft = self.force_takeover.lock().unwrap();
-                    ft.enabled && ft.target_kind == "external_port"
+                    ft.enabled && matches!(ft.target_kind.as_str(), "external_port" | "app_groups")
                 };
                 if currently_enabled && !in_external_takeover {
                     let _guard = self.op_lock.lock().await;
@@ -1961,6 +2005,7 @@ mod tests {
             .any(|d| d.contains("WPS Office")));
 
         let yaml = synthesize_force_port_takeover_yaml(&ForcePortTakeoverParams {
+            family_routes: None,
             use_system_proxy: true,
             target_port: 10808,
             target_protocol: "socks5".into(),
@@ -2019,6 +2064,7 @@ mod tests {
 
         for use_system_proxy in [false, true] {
             let yaml = synthesize_force_port_takeover_yaml(&ForcePortTakeoverParams {
+                family_routes: None,
                 use_system_proxy,
                 target_port: 10808,
                 target_protocol: "socks5".into(),

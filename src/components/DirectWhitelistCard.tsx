@@ -135,10 +135,11 @@ export function DirectWhitelistCard() {
   const [routeMessage, setRouteMessage] = useState("");
   const [saving, setSaving] = useState(false);
 
+  const groupMode = useAppStore(s => s.forceTakeover.enabled && s.forceTakeover.targetKind === "app_groups");
   const enabled = settings.directAppWhitelistEnabled;
   const routeLabel = (selected: boolean) =>
     !selected
-      ? "跟随代理"
+      ? "跟随默认线路"
       : running && !entryLost && !directMode
       ? "本地直连"
       : "等待应用";
@@ -239,9 +240,12 @@ export function DirectWhitelistCard() {
           />
         </div>
 
+        {groupMode && <p className="text-xs text-ink-secondary">已单独选择线路的软件组，请在「按软件组分流」处切换。</p>}
         <div className="divide-y divide-hairline">
           {presets.map(({ name, key }) => {
-            const checked = enabled && settings[key];
+            const id = { bypassEdge: "edge", bypassWechat: "wechat", bypassQq: "qq", bypassWorkbuddy: "workbuddy" } as const;
+            const override = groupMode && settings.familyRoutes?.[id[key]];
+            const checked = override ? override === "direct" : enabled && settings[key];
             return (
               <div key={key} className="flex items-center gap-2 py-2 text-xs">
                 <span className="flex-1 font-medium text-[13px] text-ink">
@@ -254,10 +258,11 @@ export function DirectWhitelistCard() {
                       : "text-ink-secondary"
                   }
                 >
-                  {routeLabel(checked)}
+                  {override ? (checked ? "整组直连" : "整组代理") : routeLabel(checked)}
                 </span>
                 <ToggleSwitch
                   checked={checked}
+                  disabled={Boolean(override)}
                   ariaLabel={name + " 本地直连"}
                   onChange={(next) => void selectPreset(name, next, key)}
                 />

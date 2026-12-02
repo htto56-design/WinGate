@@ -210,6 +210,8 @@ pub struct SynthesisParams {
 /// 强制接管本机已有代理端口（如 v2rayN 10808）的虚拟网卡合成参数
 #[derive(Debug, Clone)]
 pub struct ForcePortTakeoverParams {
+    /// Some enables per-family split routing, including when all families follow their defaults.
+    pub family_routes: Option<crate::models::FamilyRoutes>,
     pub use_system_proxy: bool,
     pub target_port: u16,
     /// "socks5" 或 "http"
@@ -710,7 +712,7 @@ pub fn synthesize_force_port_takeover_yaml(params: &ForcePortTakeoverParams) -> 
     root.insert("bind-address".into(), Value::String("127.0.0.1".into()));
     root.insert("mode".into(), Value::String("rule".into()));
     root.insert("log-level".into(), Value::String("warning".into()));
-    root.insert("ipv6".into(), Value::Bool(false));
+    root.insert("ipv6".into(), Value::Bool(params.family_routes.is_some()));
     root.insert(
         "external-controller".into(),
         Value::String(format!("127.0.0.1:{}", params.controller_port)),
@@ -731,15 +733,21 @@ pub fn synthesize_force_port_takeover_yaml(params: &ForcePortTakeoverParams) -> 
     }
 
     if !params.use_system_proxy {
+        let direct_dns = |family, fallback| params.family_routes.as_ref().and_then(|m| m.get(&family))
+            .map_or(fallback, |route| *route == crate::models::FamilyRoute::Direct);
         root.insert(
             "dns".into(),
             Value::Mapping(build_takeover_dns_map(
                 params.dns_port,
-                params.bypass_wechat_dns,
-                params.bypass_qq_dns,
+                direct_dns(crate::models::AppFamily::Wechat, params.bypass_wechat_dns),
+                direct_dns(crate::models::AppFamily::Qq, params.bypass_qq_dns),
             )),
         );
-        root.insert("tun".into(), Value::Mapping(build_takeover_tun_map(!has_iface)));
+        let mut tun = build_takeover_tun_map(!has_iface);
+        if params.family_routes.is_some() {
+            tun.insert("inet6-address".into(), Value::Sequence(vec!["fdfe:dcba:9876::1/126".into()]));
+        }
+        root.insert("tun".into(), Value::Mapping(tun));
     }
 
     let mut proxy = Mapping::new();
@@ -781,7 +789,7 @@ pub fn synthesize_force_port_takeover_yaml(params: &ForcePortTakeoverParams) -> 
         "mihomo.exe".into(),
     ];
     // In system-proxy mode WinGate's own website IP check must follow the default app route.
-    if !params.use_system_proxy { bypass_procs.push("WinGate.exe".into()); }
+    if !params.use_system_proxy && params.family_routes.is_none() { bypass_procs.push("WinGate.exe".into()); }
     if let Some(owner) = params
         .owner_process_name
         .as_deref()
@@ -792,15 +800,32 @@ pub fn synthesize_force_port_takeover_yaml(params: &ForcePortTakeoverParams) -> 
             bypass_procs.insert(0, owner.to_string());
         }
     }
+    for name in &bypass_procs {
+        rules.push(Value::String(format!("PROCESS-NAME,{name},{direct_target}")));
+    }
+    if let Some(routes) = &params.family_routes {
+        // LAN requests and the upstream core must never be forwarded back through the upstream.
+        append_lan_rules(&mut rules);
+        for (family, route) in routes {
+            let target = match route {
+                crate::models::FamilyRoute::Proxy => proxy_name,
+                crate::models::FamilyRoute::Direct => direct_target,
+            };
+            for matcher in family.matchers() {
+                rules.push(Value::String(format!("{matcher},{target}")));
+                // An HTTP outbound cannot carry UDP. Prevent a skipped proxy rule from falling through to DIRECT.
+                if *route == crate::models::FamilyRoute::Proxy && proto == "http" {
+                    rules.push(Value::String(format!("{matcher},REJECT")));
+                }
+            }
+        }
+    }
     // 2. 注入用户开启的“应用本地直连白名单”（例如微信、QQ，强制走物理网卡直连、绝不经过代理端口）
     for proc_name in &params.direct_whitelist_processes {
         let clean = sanitize_process_name(proc_name);
         if !clean.is_empty() && !bypass_procs.iter().any(|p| p.eq_ignore_ascii_case(&clean)) {
-            bypass_procs.push(clean);
+            rules.push(Value::String(format!("PROCESS-NAME,{clean},{direct_target}")));
         }
-    }
-    for proc_name in bypass_procs {
-        rules.push(Value::String(format!("PROCESS-NAME,{proc_name},{direct_target}")));
     }
     let mut seen_dirs = HashSet::new();
     for dir in &params.direct_whitelist_path_rules {
@@ -814,22 +839,68 @@ pub fn synthesize_force_port_takeover_yaml(params: &ForcePortTakeoverParams) -> 
         }
     }
 
-    // 3. 保留本机回环与局域网内网访问
+    if params.family_routes.is_some() {
+        // Programs already using the manual proxy enter the mixed port. Raw sockets enter through TUN.
+        rules.push(Value::String(format!("IN-PORT,{},{proxy_name}", params.mixed_port)));
+        rules.push(Value::String("MATCH,DIRECT".into()));
+    } else {
+        append_lan_rules(&mut rules);
+        rules.push(Value::String(format!("MATCH,{proxy_name}")));
+    }
+    root.insert("rules".into(), Value::Sequence(rules));
+
+    serde_yaml::to_string(&Value::Mapping(root)).context("生成强制接管运行配置失败")
+}
+
+
+impl crate::models::AppFamily {
+    pub(crate) fn process_names(self) -> Vec<&'static str> {
+        use crate::models::AppFamily::*;
+        match self {
+            Openai => vec!["ChatGPT.exe", "Codex.exe", "codex-app-server.exe"],
+            Wps => crate::windows::procman::WPS_MAIN_EXES.iter().chain(crate::windows::procman::WPS_BG_EXES).copied().collect(),
+            Edge => vec!["msedge.exe"],
+            Wechat => WECHAT_DIRECT_PROCESSES.to_vec(),
+            Qq => QQ_DIRECT_PROCESSES.to_vec(),
+            Workbuddy => WORKBUDDY_DIRECT_PROCESSES.to_vec(),
+        }
+    }
+
+    pub(crate) fn path_patterns(self) -> Vec<String> {
+        use crate::models::AppFamily::*;
+        // Restrict shared helper names (node, WebView, etc.) to software-specific installation directories.
+        let subdirs: &[&str] = match self {
+            Openai => &[r"WindowsApps[\\/]+OpenAI\.(?:Codex|ChatGPT)(?:-Desktop)?_[^\\/]+",
+                        r"node_modules[\\/]@openai[\\/]codex(?:-win32-[^\\/]+)?",
+                        r"Programs[\\/](?:ChatGPT|Codex)"],
+            Wps => &[r"Kingsoft[\\/]WPS Office"],
+            Edge => &[r"Microsoft[\\/]Edge[\\/]Application"],
+            Wechat => &[r"Tencent[\\/](?:WeChat|Weixin)"],
+            Qq => &[r"Tencent[\\/](?:QQ|QQNT|TIM)"],
+            Workbuddy => &[r"Programs[\\/]WorkBuddy", r"\.workbuddy"],
+        };
+        subdirs.iter().map(|dir| format!(r"(?i)[\\/]{dir}[\\/]")).collect()
+    }
+
+    fn matchers(self) -> Vec<String> {
+        self.process_names().into_iter().map(|n| format!("PROCESS-NAME,{n}"))
+            .chain(self.path_patterns().into_iter().map(|p| format!("PROCESS-PATH-REGEX,{p}"))).collect()
+    }
+}
+
+fn append_lan_rules(rules: &mut Vec<Value>) {
     for lan_rule in [
         "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
         "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
         "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
         "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
         "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve",
+        "IP-CIDR6,::1/128,DIRECT,no-resolve",
+        "IP-CIDR6,fc00::/7,DIRECT,no-resolve",
+        "IP-CIDR6,fe80::/10,DIRECT,no-resolve",
     ] {
         rules.push(Value::String(lan_rule.into()));
     }
-
-    // 4. 其余全部流量（含浏览器、后台软件、UDP/WebRTC 与域名解析）强制走指定代理端口
-    rules.push(Value::String(format!("MATCH,{}", proxy_name)));
-    root.insert("rules".into(), Value::Sequence(rules));
-
-    serde_yaml::to_string(&Value::Mapping(root)).context("生成强制接管运行配置失败")
 }
 
 fn build_takeover_dns_map(
@@ -1174,6 +1245,7 @@ proxies:
     #[test]
     fn external_tun_uses_a_physical_ipv4_outbound_for_edge_only_when_selected() {
         let mut p = ForcePortTakeoverParams {
+            family_routes: None,
             use_system_proxy: true, target_port: 10808, target_protocol: "socks5".into(),
             owner_process_name: None, physical_interface: Some("WLAN".into()), mixed_port: 7897,
             controller_port: 19090, controller_secret: "test".into(), dns_port: 1053,
@@ -1200,6 +1272,45 @@ proxies:
     }
 
     #[test]
+    fn grouped_routes_validate_with_mihomo_and_keep_unknown_traffic_on_its_original_ingress() -> Result<()> {
+        use crate::models::{AppFamily::*, FamilyRoute::*};
+        let resources = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
+        let dir = std::env::temp_dir().join(format!("wingate-groups-{}", uuid::Uuid::new_v4()));
+        ensure_geo_files(&resources, &dir)?;
+        let mut params = ForcePortTakeoverParams {
+            family_routes: Some([(Openai, Proxy), (Wps, Direct), (Edge, Proxy)].into_iter().collect()),
+            use_system_proxy: false, target_port: 10808, target_protocol: "socks5".into(),
+            owner_process_name: Some("xray.exe".into()), physical_interface: None, mixed_port: 17897,
+            controller_port: 19095, controller_secret: "test".into(), dns_port: 11053,
+            direct_whitelist_processes: vec!["msedge.exe".into()], direct_whitelist_path_rules: vec![],
+            bypass_wechat_dns: false, bypass_qq_dns: false,
+        };
+        for protocol in ["http", "socks5"] {
+            params.target_protocol = protocol.into();
+            let yaml = synthesize_force_port_takeover_yaml(&params)?;
+            validate_and_commit_runtime_config(&resources.join("mihomo.exe"), &dir, &yaml)?;
+            let config: Value = serde_yaml::from_str(&yaml)?;
+            assert_eq!(config["tun"]["enable"].as_bool(), Some(true));
+            let rules: Vec<_> = config["rules"].as_sequence().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+            let index = |rule: &str| rules.iter().position(|r| *r == rule).unwrap();
+            assert!(index("PROCESS-NAME,xray.exe,DIRECT") < index("PROCESS-NAME,Codex.exe,本地强接管出口"));
+            assert!(index("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve") < index("PROCESS-NAME,ChatGPT.exe,本地强接管出口"));
+            assert!(index("PROCESS-NAME,msedge.exe,本地强接管出口") < index("PROCESS-NAME,msedge.exe,DIRECT"));
+            assert!(index("PROCESS-NAME,wpscloudsvr.exe,DIRECT") < index("IN-PORT,17897,本地强接管出口"));
+            assert_eq!(rules.last(), Some(&"MATCH,DIRECT"));
+            assert_eq!(rules.contains(&"PROCESS-NAME,Codex.exe,REJECT"), protocol == "http");
+        }
+        let openai_paths = regex::RegexSet::new(Openai.path_patterns())?;
+        assert!(openai_paths.is_match(r"C:\Program Files\WindowsApps\OpenAI.Codex_1.2_x64__abc\app\resources\node.exe"));
+        assert!(!openai_paths.is_match(r"C:\Program Files\nodejs\node.exe"));
+        assert!(regex::RegexSet::new(Wps.path_patterns())?.is_match(r"C:\Kingsoft\WPS Office\12\office6\helper.exe"));
+        params.family_routes.as_mut().unwrap().clear();
+        assert!(!synthesize_force_port_takeover_yaml(&params)?.contains("PROCESS-NAME,Codex.exe"));
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn test_force_port_takeover_yaml_passes_real_mihomo_validation() {
         let resources_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
         let mihomo_bin = resources_dir.join("mihomo.exe");
@@ -1216,6 +1327,7 @@ proxies:
             &["C:\\Apps\\baidunetdisk.exe".into()],
         );
         let yaml = synthesize_force_port_takeover_yaml(&ForcePortTakeoverParams {
+            family_routes: None,
             use_system_proxy: false,
             target_port: 10808,
             target_protocol: "socks5".into(),

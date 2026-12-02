@@ -118,30 +118,30 @@ pub async fn inspect_network_environment(
         None => Some(direct_client.clone()),
     };
 
-    let ((domestic_ip, domestic_response_ms), (effective_ip, cf_trace, dns_raw)) = tokio::join!(
+    let (domestic_ip, (effective_ip, cf_trace, dns_raw)) = tokio::join!(
         async {
             let Some(ip) = LocalNetMonitor::physical_ipv4() else {
-                return (IpGeoInfo { detail: "未找到已连接的本地 IPv4 宽带网卡".into(), ..Default::default() }, None);
+                return IpGeoInfo { detail: "未找到已连接的本地 IPv4 宽带网卡".into(), ..Default::default() };
             };
             match reqwest::Client::builder().no_proxy().local_address(IpAddr::V4(ip))
                 .timeout(Duration::from_secs(7)).build() {
                 Ok(physical) => {
                     let (geo, trace) = tokio::join!(fetch_domestic_ip(&physical), fetch_cloudflare_trace(&physical));
-                    (geo_for_site(geo, trace.ip.as_deref(), trace.country.as_deref()), trace.response_ms)
+                    geo_for_site(geo, trace.0.as_deref(), trace.1.as_deref())
                 }
-                Err(err) => (IpGeoInfo { detail: format!("绑定宽带网卡失败：{err}"), ..Default::default() }, None),
+                Err(err) => IpGeoInfo { detail: format!("绑定宽带网卡失败：{err}"), ..Default::default() },
             }
         },
         async {
             let Some(client) = effective_client.as_ref() else {
-                return (IpGeoInfo { detail: "无法使用配置的代理检测出口".into(), ..Default::default() }, SiteTrace::default(), None);
+                return (IpGeoInfo { detail: "无法使用配置的代理检测出口".into(), ..Default::default() }, (None, None), None);
             };
             tokio::join!(fetch_effective_geo_ip(client), fetch_cloudflare_trace(client),
                 async { if ip_only { None } else { fetch_dns_exit(client).await } })
         },
     );
 
-    let SiteTrace { ip: cloudflare_ip, country: cloudflare_country, response_ms: effective_response_ms } = cf_trace;
+    let (cloudflare_ip, cloudflare_country) = cf_trace;
     let effective_ip = geo_for_site(effective_ip, cloudflare_ip.as_deref(), cloudflare_country.as_deref());
     let dns_leak = evaluate_dns_leak(dns_raw, &effective_ip, effective_proxy_url.is_some());
 
@@ -163,8 +163,6 @@ pub async fn inspect_network_environment(
         detected_proxy_process,
         domestic_ip,
         effective_ip,
-        domestic_response_ms,
-        effective_response_ms,
         cloudflare_country,
         cloudflare_ip,
         dns_leak,
@@ -502,79 +500,28 @@ async fn fetch_effective_geo_ip(client: &reqwest::Client) -> IpGeoInfo {
     }
 }
 
-#[derive(Default)]
-struct SiteTrace {
-    ip: Option<String>,
-    country: Option<String>,
-    response_ms: Option<u64>,
-}
-
-fn parse_site_trace(text: &str, elapsed: Duration) -> SiteTrace {
-    let field = |key: &str| text.lines().find_map(|line| line.strip_prefix(key)).map(str::trim);
-    let Some(ip) = field("ip=").and_then(|v| v.parse::<IpAddr>().ok()) else {
-        return SiteTrace::default();
-    };
-    SiteTrace {
-        ip: Some(ip.to_string()),
-        country: field("loc=").map(str::to_uppercase),
-        response_ms: Some(elapsed.as_millis() as u64),
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn latency_requires_a_valid_trace_and_preserves_measured_time() {
-    let elapsed = Duration::from_millis(137);
-    assert_eq!(parse_site_trace("ip=2001:db8::1\nloc=SG", elapsed).response_ms, Some(137));
-    assert_eq!(parse_site_trace("ip=bad\nloc=SG", elapsed).response_ms, None);
-    assert_eq!(parse_site_trace("<html>login</html>", elapsed).response_ms, None);
-}
-
-async fn fetch_cloudflare_trace(client: &reqwest::Client) -> SiteTrace {
-    fetch_site_trace(client, "https://www.cloudflare.com/cdn-cgi/trace").await
-}
-
-async fn fetch_site_trace(client: &reqwest::Client, url: &str) -> SiteTrace {
-    let started = std::time::Instant::now();
+async fn fetch_cloudflare_trace(client: &reqwest::Client) -> (Option<String>, Option<String>) {
     if let Ok(resp) = client
-        .get(url)
+        .get("https://www.cloudflare.com/cdn-cgi/trace")
         .send()
         .await
     {
         if resp.status().is_success() {
             if let Ok(text) = resp.text().await {
-                return parse_site_trace(&text, started.elapsed());
+                let mut ip = None;
+                let mut loc = None;
+                for line in text.lines() {
+                    if let Some(v) = line.strip_prefix("ip=") {
+                        ip = Some(v.trim().to_string());
+                    } else if let Some(v) = line.strip_prefix("loc=") {
+                        loc = Some(v.trim().to_uppercase());
+                    }
+                }
+                return (ip, loc);
             }
         }
     }
-    SiteTrace::default()
-}
-
-#[cfg(test)]
-#[tokio::test]
-async fn response_timing_reuses_one_request_per_route_on_success_and_failure() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/trace", server.local_addr().unwrap());
-    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().unwrap();
-    let ((), (success, failure)) = tokio::join!(async {
-        for status in ["200 OK", "503 Service Unavailable"] {
-            let (mut socket, _) = server.accept().await.unwrap();
-            let mut request = [0; 1024];
-            let n = socket.read(&mut request).await.unwrap();
-            assert!(request[..n].starts_with(b"GET /trace "));
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            let body = "ip=192.0.2.1\nloc=SG";
-            let response = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-            socket.write_all(response.as_bytes()).await.unwrap();
-        }
-    }, async {
-        (fetch_site_trace(&client, &url).await, fetch_site_trace(&client, &url).await)
-    });
-    assert!(success.response_ms.is_some_and(|ms| ms >= 25));
-    assert_eq!(failure.response_ms, None);
-    assert!(tokio::time::timeout(Duration::from_millis(30), server.accept()).await.is_err());
+    (None, None)
 }
 
 async fn fetch_dns_exit(client: &reqwest::Client) -> Option<(String, String)> {
