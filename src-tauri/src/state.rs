@@ -540,6 +540,13 @@ impl AppState {
         let params = self.build_synthesis_params()?;
         let (rendered_yaml, meta) = synthesize_runtime_yaml(raw_opt, &params, has_geosite)?;
 
+        // Importing a subscription must not replace a running external-port session.
+        if self.active_external_takeover.lock().unwrap().is_some() {
+            return crate::config::synthesizer::validate_runtime_candidate(
+                &self.paths.mihomo_bin, &self.paths.runtime_dir, &rendered_yaml, None,
+            );
+        }
+
         let committed_path = validate_and_commit_runtime_config(
             &self.paths.mihomo_bin,
             &self.paths.runtime_dir,
@@ -592,6 +599,11 @@ impl AppState {
     }
 
     async fn start_gateway_locked(&self) -> Result<()> {
+        if *self.enabled.lock().unwrap() {
+            anyhow::ensure!(!self.force_takeover.lock().unwrap().enabled,
+                "请先关闭首页正在运行的代理，再启动订阅系统代理");
+            return Ok(());
+        }
         let mut previous_proxy = sysproxy::read_system_proxy()?;
         previous_proxy.flags = Some(sysproxy::connection_flags(None)?);
         let active_sub = self.read_active_raw_subscription()?;
@@ -657,6 +669,21 @@ impl AppState {
         Ok(())
     }
 
+    async fn wait_for_core_start(&self, needs_tun: bool, timeout: Duration) -> Result<String> {
+        let version = self.api_client().wait_until_ready(timeout).await?;
+        if needs_tun {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+            loop {
+                anyhow::ensure!(self.mihomo.lock().unwrap().is_alive(), "代理核心在虚拟网卡启动期间退出");
+                if LocalNetMonitor::detect_wingate_tun_active() { break; }
+                anyhow::ensure!(tokio::time::Instant::now() < deadline,
+                    "WinGateTakeover 虚拟网卡未就绪，请检查管理员权限，并确认其他软件的 TUN 已关闭");
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        }
+        Ok(version)
+    }
+
     async fn restart_core(&self) -> Result<()> {
         let runtime_yaml = self.paths.runtime_yaml_path();
         anyhow::ensure!(runtime_yaml.is_file(), "缺少代理运行配置");
@@ -664,8 +691,9 @@ impl AppState {
             let mut ctrl = self.mihomo.lock().unwrap();
             ctrl.spawn_process(&self.paths.mihomo_bin, &self.paths.runtime_dir, &runtime_yaml)?;
         }
-        let api = self.api_client();
-        if let Err(error) = api.wait_until_ready(Duration::from_secs(4)).await {
+        let takeover = self.force_takeover.lock().unwrap().enabled;
+        let needs_tun = takeover && !self.active_external_takeover.lock().unwrap().as_ref().is_some_and(|ctx| ctx.use_system_proxy);
+        if let Err(error) = self.wait_for_core_start(needs_tun, Duration::from_secs(4)).await {
             self.mihomo.lock().unwrap().stop_process();
             return Err(error);
         }
@@ -734,6 +762,15 @@ impl AppState {
         let _guard = self.op_lock.lock().await;
         self.db.set_meta_value(RESUME_APP_ROUTES, "")?;
         self.stop_gateway_inner(true)?;
+        Ok(())
+    }
+
+    pub async fn clear_subscription_gateway(&self) -> Result<()> {
+        let _guard = self.op_lock.lock().await;
+        if *self.enabled.lock().unwrap() && self.active_external_takeover.lock().unwrap().is_none() {
+            self.stop_gateway_inner(true)?;
+        }
+        *self.proxies.lock().unwrap() = ProxyOverview::default();
         Ok(())
     }
 
@@ -884,6 +921,8 @@ impl AppState {
             }
             anyhow::bail!("请先关闭当前 WinGate 代理，再开启按软件组分流");
         }
+        anyhow::ensure!(!*self.enabled.lock().unwrap(),
+            "WinGate 已在运行。请先关闭当前代理，再切换代理来源。");
         self.db.set_meta_value(RESUME_APP_ROUTES, "")?;
         self.start_takeover_locked(target_kind, target_port, target_protocol, ExternalMode::Automatic).await
     }
@@ -1027,6 +1066,13 @@ impl AppState {
             anyhow::bail!(
                 "检测到 {owner} 正在开启，当前软件已由原软件接管走代理；如需改由 WinGate 自建虚拟网卡按软件分流，请先在 v2rayN 关闭 TUN（保留本机端口），再点击开启。"
             );
+        }
+        if running && context.is_none() {
+            let ft = self.force_takeover.lock().unwrap();
+            if ft.enabled && ft.target_kind == "wingate_sub" {
+                anyhow::ensure!(LocalNetMonitor::detect_wingate_tun_active(), "独立代理的虚拟网卡未就绪");
+                return Ok(());
+            }
         }
         if running {
             let Some(ctx) = context else {
@@ -1333,30 +1379,22 @@ impl AppState {
                 ft.target_kind = "wingate_sub".into();
                 ft.physical_interface = physical_iface.clone();
             }
-            *self.mode.lock().unwrap() = GatewayMode::Global;
-            let _ = self.db.set_meta_value("gateway_mode", "global");
-
-            if let Err(err) = self.rebuild_and_apply_config(None).await {
-                self.force_takeover.lock().unwrap().enabled = false;
-                *self.status.lock().unwrap() = CoreStatus::Error;
-                *self.last_error.lock().unwrap() = Some(err.to_string());
-                return Err(err);
-            }
-
-            let runtime_yaml = self.paths.runtime_yaml_path();
-            self.mihomo.lock().unwrap().spawn_process(
-                &self.paths.mihomo_bin,
-                &self.paths.runtime_dir,
-                &runtime_yaml,
-            )?;
-
-            let api = self.api_client();
-            if let Err(err) = api.wait_until_ready(Duration::from_secs(6)).await {
-                self.mihomo.lock().unwrap().stop_process();
-                self.force_takeover.lock().unwrap().enabled = false;
-                *self.status.lock().unwrap() = CoreStatus::Error;
-                *self.last_error.lock().unwrap() = Some(err.to_string());
-                return Err(err);
+            let start = async {
+                self.rebuild_and_apply_config(None).await?;
+                self.mihomo.lock().unwrap().spawn_process(
+                    &self.paths.mihomo_bin, &self.paths.runtime_dir, &self.paths.runtime_yaml_path(),
+                )?;
+                self.wait_for_core_start(true, Duration::from_secs(6)).await
+            }.await;
+            match start {
+                Ok(version) => *self.core_version.lock().unwrap() = version,
+                Err(err) => {
+                    self.mihomo.lock().unwrap().stop_process();
+                    self.force_takeover.lock().unwrap().enabled = false;
+                    *self.status.lock().unwrap() = CoreStatus::Error;
+                    *self.last_error.lock().unwrap() = Some(err.to_string());
+                    return Err(err);
+                }
             }
             *self.active_external_takeover.lock().unwrap() = None;
             let _ = self.sync_live_proxies_from_core().await;
@@ -1450,8 +1488,7 @@ impl AppState {
                 &runtime_yaml,
             )?;
 
-            let api = self.api_client();
-            match api.wait_until_ready(Duration::from_secs(6)).await {
+            match self.wait_for_core_start(!use_system_proxy, Duration::from_secs(6)).await {
                 Ok(ver) => {
                     *self.core_version.lock().unwrap() = ver;
                 }
@@ -1508,6 +1545,10 @@ impl AppState {
             return Err(err.context("切换 Windows 代理入口失败"));
         }
 
+        if kind == "wingate_sub" {
+            *self.mode.lock().unwrap() = GatewayMode::Global;
+            let _ = self.db.set_meta_value("gateway_mode", "global");
+        }
         let _ = rescue::flush_system_dns();
         self.write_sentinel();
         *self.enabled.lock().unwrap() = true;
@@ -1572,7 +1613,7 @@ impl AppState {
                         &self.paths.runtime_dir,
                         &runtime_yaml,
                     )?;
-                    api.wait_until_ready(Duration::from_secs(5)).await?;
+                    self.wait_for_core_start(!ctx.use_system_proxy, Duration::from_secs(5)).await?;
                 }
                 api.reconnect_changed_apps(changed, patterns).await?;
                 if !grouped { let _ = rescue::flush_system_dns(); }

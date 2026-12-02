@@ -327,8 +327,7 @@ pub async fn subscription_delete(
             let _guard = state.op_lock.lock().await;
             let _ = state.rebuild_and_apply_config(None).await;
         } else {
-            let _ = state.stop_gateway().await;
-            *state.proxies.lock().unwrap() = ProxyOverview::default();
+            state.clear_subscription_gateway().await.map_err(map_err)?;
         }
     }
     state.bootstrap_payload().map_err(map_err)

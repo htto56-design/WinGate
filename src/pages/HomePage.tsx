@@ -67,7 +67,8 @@ export function HomePage() {
   const toggleDirect = useAppStore((s) => s.toggleDirect);
 
   const detectedFirst = forceTakeover.detectedPorts[0];
-  const upstreamLabel =
+  const standalone = enabled && (!takeover || forceTakeover.targetKind === "wingate_sub");
+  const upstreamLabel = standalone ? `WinGate · ${activeNodeName || "我的线路"}` :
     telemetry.upstreamProxyLabel ||
     (detectedFirst ? `${detectedFirst.displayName}（127.0.0.1:${detectedFirst.port}）` : "");
   const extTunName = telemetry.conflictTunName || forceTakeover.conflictAdapter;
@@ -76,7 +77,8 @@ export function HomePage() {
     forceTakeover.conflictAdapterOwner ||
     (extTunName ? `外部虚拟网卡（${extTunName}）` : null);
   const wingateTunActive = Boolean(telemetry.wingateTunActive || forceTakeover.wingateTunActive);
-  const isGroupMode = takeover && forceTakeover.targetKind === "app_groups";
+  const expectsTun = takeover && forceTakeover.targetKind !== "external_port";
+  const tunLabel = wingateTunActive ? "WinGateTakeover · 运行中" : expectsTun ? "未检测到网卡" : takeover ? "系统代理分流" : "未开启";
 
   const headline = loading
     ? "正在读取当前网络状态…"
@@ -86,8 +88,12 @@ export function HomePage() {
     ? "代理连接异常"
     : status === "starting"
     ? "正在切换网络分流…"
-    : wingateTunActive || isGroupMode
+    : standalone && wingateTunActive
+    ? "WinGate 独立代理已开启"
+    : wingateTunActive
     ? "WinGate 自建虚拟网卡正在按软件分流"
+    : expectsTun
+    ? "尚未检测到 WinGate 虚拟网卡"
     : extTunOwner && takeover
     ? `${extTunOwner} 与 WinGate 系统分流协作中`
     : extTunOwner
@@ -106,8 +112,14 @@ export function HomePage() {
     ? extTunOwner
       ? `已关闭系统代理；注意 ${extTunOwner} 仍在运行，如需彻底停用请在原软件关闭 TUN。`
       : "WinGate 代理和 Windows 系统代理均已关闭，所有软件正直接通过本地宽带联网。"
-    : wingateTunActive || isGroupMode
+    : standalone && wingateTunActive
+    ? `当前节点为「${activeNodeName || "我的线路"}」。直连名单走本地宽带，其余公网流量通过 WinGate 的节点联网。`
+    : expectsTun && !wingateTunActive
+    ? "请查看代理状态或诊断日志，确认虚拟网卡已成功启动。"
+    : wingateTunActive && forceTakeover.targetKind === "app_groups"
     ? `WinGate 已自建虚拟网卡（WinGateTakeover）：左侧勾选走代理的软件（含 ChatGPT/Codex、Chrome、Antigravity 等后台组件）正强制经 ${upstreamLabel || `端口 ${forceTakeover.targetPort}`} 联网，其余走本地宽带。`
+    : wingateTunActive
+    ? `整机流量由 WinGate 虚拟网卡接管，代理来源为 ${upstreamLabel || forceTakeover.targetLabel}。`
     : extTunOwner
     ? takeover
       ? `遵循系统代理的软件已由 WinGate 按名单分流；忽略系统代理的软件当前仍经过 ${extTunOwner}。`
@@ -118,7 +130,7 @@ export function HomePage() {
     ? "当前使用内置订阅线路分流，可在右侧「我的线路」切换地区。"
     : upstreamLabel
     ? `已检测到 ${upstreamLabel} 在后台待命；点击左侧「开启强制代理」，WinGate 将自建虚拟网卡让选定软件在无外部 TUN 时依旧强制走代理。`
-    : "未检测到运行中的代理客户端或虚拟网卡；如使用 v2rayN，请先启动它后再回到这里分流。";
+    : "可选择「独立代理」使用已导入的节点，或启动 v2rayN 后通过本机端口分流。";
 
   return (
     <div className="overview-stack">
@@ -154,12 +166,12 @@ export function HomePage() {
             <span className="font-medium truncate">{extTunOwner ? `${extTunOwner} · 已开启` : "未开启"}</span>
           </div>
           <div
-            title={`WinGate 虚拟网卡：${wingateTunActive ? "WinGateTakeover · 运行中" : takeover ? "未建网卡（仅系统代理）" : "未开启"}`}
+            title={`WinGate 虚拟网卡：${tunLabel}`}
             className="min-w-0 flex items-center gap-1.5 px-2.5 py-1.5 rounded-[8px] bg-white/10 border border-white/18 text-white"
           >
             <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${wingateTunActive ? "bg-[#4ade80]" : takeover ? "bg-[#38bdf8]" : "bg-white/45"}`} />
             <span className="text-white/75 shrink-0">WinGate 虚拟网卡</span>
-            <span className="font-medium truncate">{wingateTunActive ? "WinGateTakeover · 运行中" : takeover ? "系统代理分流" : "未开启"}</span>
+            <span className="font-medium truncate">{tunLabel}</span>
           </div>
         </div>
       </section>

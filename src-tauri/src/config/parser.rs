@@ -72,7 +72,7 @@ pub fn normalize_subscription_content(raw: &str) -> Result<(String, usize)> {
 
     // 2. 尝试 Base64 解码或明文分享链接解析（ss:// vmess:// vless:// trojan:// hysteria2://）
     let decoded_text = decode_base64_flex(trimmed).unwrap_or_else(|| trimmed.to_string());
-    let proxies = parse_uri_lines(&decoded_text);
+    let proxies = parse_uri_lines(&decoded_text)?;
     if !proxies.is_empty() {
         let count = proxies.len();
         let mut root = Mapping::new();
@@ -319,7 +319,8 @@ fn from_hex(b: u8) -> Option<u8> {
     }
 }
 
-fn parse_uri_lines(text: &str) -> Vec<Value> {
+fn parse_uri_lines(text: &str) -> Result<Vec<Value>> {
+    let mut vless_error = None;
     let mut result = Vec::new();
     let mut seen_names = HashSet::new();
 
@@ -335,7 +336,13 @@ fn parse_uri_lines(text: &str) -> Vec<Value> {
         } else if l.starts_with("vmess://") {
             parse_vmess_uri(l, idx + 1)
         } else if l.starts_with("vless://") {
-            parse_vless_uri(l, idx + 1)
+            match parse_vless_uri(l, idx + 1) {
+                Ok(node) => Some(node),
+                Err(error) => {
+                    vless_error = Some(error);
+                    None
+                }
+            }
         } else if l.starts_with("hysteria2://") || l.starts_with("hy2://") {
             parse_hysteria2_uri(l, idx + 1)
         } else {
@@ -358,7 +365,10 @@ fn parse_uri_lines(text: &str) -> Vec<Value> {
             result.push(Value::Mapping(map));
         }
     }
-    result
+    if result.is_empty() {
+        if let Some(error) = vless_error { return Err(error); }
+    }
+    Ok(result)
 }
 
 fn parse_ss_uri(uri: &str, idx: usize) -> Option<Mapping> {
@@ -478,13 +488,13 @@ fn parse_vmess_uri(uri: &str, idx: usize) -> Option<Mapping> {
     Some(m)
 }
 
-fn parse_vless_uri(uri: &str, idx: usize) -> Option<Mapping> {
-    let u = Url::parse(uri).ok()?;
-    let host = u.host_str()?.to_string();
+fn parse_vless_uri(uri: &str, idx: usize) -> Result<Mapping> {
+    let u = Url::parse(uri).map_err(|_| anyhow!("VLESS 链接格式错误"))?;
+    let host = u.host_str().context("VLESS 链接缺少服务器")?.to_string();
     let port = u.port().unwrap_or(443);
     let uuid = url_decode_lossy(u.username());
     if uuid.is_empty() {
-        return None;
+        return Err(anyhow!("VLESS 链接缺少用户 ID"));
     }
     let name = u
         .fragment()
@@ -499,24 +509,54 @@ fn parse_vless_uri(uri: &str, idx: usize) -> Option<Mapping> {
     m.insert("port".into(), Value::Number(port.into()));
     m.insert("uuid".into(), Value::String(uuid));
     m.insert("udp".into(), Value::Bool(true));
-    for (k, v) in u.query_pairs() {
-        match k.as_ref() {
-            "security" if v == "tls" || v == "reality" => {
-                m.insert("tls".into(), Value::Bool(true));
-            }
-            "sni" if !v.is_empty() => {
-                m.insert("servername".into(), Value::String(v.into_owned()));
-            }
-            "flow" if !v.is_empty() => {
-                m.insert("flow".into(), Value::String(v.into_owned()));
-            }
-            "type" if v == "ws" => {
-                m.insert("network".into(), Value::String("ws".into()));
-            }
-            _ => {}
-        }
+    let query: std::collections::HashMap<_, _> = u.query_pairs().collect();
+    let get = |key: &str| query.get(key).map(|v| v.as_ref()).unwrap_or("");
+    for (key, field) in [("sni", "servername"), ("fp", "client-fingerprint"), ("flow", "flow"), ("encryption", "encryption")] {
+        if !get(key).is_empty() { m.insert(field.into(), get(key).into()); }
     }
-    Some(m)
+    match get("security") {
+        "" | "none" => {}
+        "tls" | "reality" => {
+            m.insert("tls".into(), true.into());
+            if get("security") == "reality" {
+                anyhow::ensure!(!get("pbk").is_empty(), "REALITY 节点缺少公钥，请重新复制完整的节点链接");
+                let mut opts = Mapping::new();
+                opts.insert("public-key".into(), get("pbk").into());
+                opts.insert("support-x25519mlkem768".into(), true.into());
+                if !get("sid").is_empty() { opts.insert("short-id".into(), get("sid").into()); }
+                m.insert("reality-opts".into(), Value::Mapping(opts));
+            }
+            if !get("alpn").is_empty() {
+                m.insert("alpn".into(), Value::Sequence(get("alpn").split(',').map(|s| s.trim().into()).collect()));
+            }
+        }
+        _ => anyhow::bail!("暂不支持此 VLESS 安全协议，请导入兼容的 Mihomo YAML"),
+    }
+    match get("type") {
+        "" | "raw" | "tcp" => {
+            anyhow::ensure!(matches!(get("headerType"), "" | "none"), "暂不支持此 VLESS TCP 伪装，请导入兼容的 Mihomo YAML");
+        }
+        "grpc" => {
+            anyhow::ensure!(matches!(get("mode"), "" | "gun"), "暂不支持此 gRPC 模式，请导入兼容的 Mihomo YAML");
+            m.insert("network".into(), "grpc".into());
+            let mut opts = Mapping::new();
+            opts.insert("grpc-service-name".into(), get("serviceName").into());
+            m.insert("grpc-opts".into(), Value::Mapping(opts));
+        }
+        "ws" => {
+            m.insert("network".into(), "ws".into());
+            let mut opts = Mapping::new();
+            if !get("path").is_empty() { opts.insert("path".into(), get("path").into()); }
+            if !get("host").is_empty() {
+                let mut headers = Mapping::new();
+                headers.insert("Host".into(), get("host").into());
+                opts.insert("headers".into(), Value::Mapping(headers));
+            }
+            m.insert("ws-opts".into(), Value::Mapping(opts));
+        }
+        _ => anyhow::bail!("暂不支持此 VLESS 传输方式，请导入兼容的 Mihomo YAML"),
+    }
+    Ok(m)
 }
 
 fn parse_hysteria2_uri(uri: &str, idx: usize) -> Option<Mapping> {
@@ -627,6 +667,22 @@ pub fn format_protocol_badge(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vless_reality_grpc_keeps_handshake_parameters() {
+        let uri = "vless://test@example.org:443?type=grpc&serviceName=a%2Fb&security=reality&sni=example.org&fp=chrome&pbk=testkey&sid=abcd";
+        let (yaml, count) = normalize_subscription_content(uri).unwrap();
+        let doc: Value = serde_yaml::from_str(&yaml).unwrap();
+        let node = &doc["proxies"][0];
+        assert_eq!(count, 1);
+        assert_eq!(node["network"], "grpc");
+        assert_eq!(node["grpc-opts"]["grpc-service-name"], "a/b");
+        assert_eq!(node["reality-opts"]["public-key"], "testkey");
+        assert_eq!(node["reality-opts"]["short-id"], "abcd");
+        assert_eq!(node["reality-opts"]["support-x25519mlkem768"].as_bool(), Some(true));
+        assert_eq!(node["client-fingerprint"], "chrome");
+        assert!(normalize_subscription_content(&uri.replace("pbk=testkey", "pbk=")).is_err());
+    }
 
     #[test]
     fn test_parse_userinfo_header() {

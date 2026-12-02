@@ -374,25 +374,6 @@ pub fn synthesize_runtime_yaml(
         })
         .collect();
 
-    // 若存在节点且缺少自动测速组，补充一个轻量“自动选最快”分组
-    if !proxy_names.is_empty() && !existing_group_names.contains(AUTO_FASTEST_GROUP) {
-        let mut auto_group = Mapping::new();
-        auto_group.insert("name".into(), Value::String(AUTO_FASTEST_GROUP.into()));
-        auto_group.insert("type".into(), Value::String("url-test".into()));
-        auto_group.insert(
-            "url".into(),
-            Value::String("http://www.gstatic.com/generate_204".into()),
-        );
-        auto_group.insert("interval".into(), Value::Number(300.into()));
-        auto_group.insert("tolerance".into(), Value::Number(50.into()));
-        auto_group.insert(
-            "proxies".into(),
-            Value::Sequence(proxy_names.iter().cloned().map(Value::String).collect()),
-        );
-        groups.push(Value::Mapping(auto_group));
-        existing_group_names.insert(AUTO_FASTEST_GROUP.into());
-    }
-
     // 定位主选择分组：优先匹配原始订阅中的第一个 select 分组；没有则创建“日常海外网页”
     let primary_group = find_matching_select_group(
         &groups,
@@ -1112,11 +1093,21 @@ pub fn validate_and_commit_runtime_config(
     runtime_dir: &Path,
     candidate_yaml: &str,
 ) -> Result<std::path::PathBuf> {
+    let final_path = runtime_dir.join("runtime.yaml");
+    validate_runtime_candidate(mihomo_bin, runtime_dir, candidate_yaml, Some(&final_path))?;
+    Ok(final_path)
+}
+
+pub(crate) fn validate_runtime_candidate(
+    mihomo_bin: &Path,
+    runtime_dir: &Path,
+    candidate_yaml: &str,
+    destination: Option<&Path>,
+) -> Result<()> {
     std::fs::create_dir_all(runtime_dir)
         .with_context(|| format!("创建运行期目录失败: {}", runtime_dir.display()))?;
 
-    let candidate_path = runtime_dir.join("runtime.candidate.yaml");
-    let final_path = runtime_dir.join("runtime.yaml");
+    let candidate_path = runtime_dir.join(format!("runtime.{}.yaml", uuid::Uuid::new_v4()));
 
     std::fs::write(&candidate_path, candidate_yaml).context("写入待校验配置失败")?;
 
@@ -1130,24 +1121,17 @@ pub fn validate_and_commit_runtime_config(
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let output = cmd
-        .output()
-        .map_err(|_| anyhow!("无法启动内置加速核心进行配置检查，请确认程序文件完整"))?;
-
-    if !output.status.success() {
-        let _ = std::fs::remove_file(&candidate_path);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        log::warn!("配置预校验失败，已自动回滚保留原配置: {} {}", stdout, stderr);
-        return Err(anyhow!(
-            "这份订阅配置存在不兼容内容，系统已自动取消应用并保留你原来的可用线路"
-        ));
-    }
-
-    // 校验通过，原子替换运行期配置
-    std::fs::copy(&candidate_path, &final_path).context("提交运行期配置失败")?;
-    let _ = std::fs::remove_file(&candidate_path);
-    Ok(final_path)
+    let result = (|| {
+        let output = cmd.output()
+            .map_err(|_| anyhow!("无法启动内置加速核心进行配置检查，请确认程序文件完整"))?;
+        anyhow::ensure!(output.status.success(), "这份订阅配置存在不兼容内容，已保留原来的可用线路");
+        if let Some(path) = destination {
+            std::fs::rename(&candidate_path, path).context("提交运行期配置失败")?;
+        }
+        Ok(())
+    })();
+    if candidate_path.exists() { let _ = std::fs::remove_file(&candidate_path); }
+    result
 }
 
 pub fn sanitize_domain(raw: &str) -> String {
@@ -1177,11 +1161,7 @@ fn build_scene_options(
     proxy_names: &[String],
     include_direct: bool,
 ) -> Vec<String> {
-    let mut opts = Vec::new();
-    opts.push(AUTO_FASTEST_GROUP.to_string());
-    if primary_group != AUTO_FASTEST_GROUP {
-        opts.push(primary_group.to_string());
-    }
+    let mut opts = vec![primary_group.to_string()];
     for n in proxy_names {
         if !opts.contains(n) {
             opts.push(n.clone());
@@ -1265,6 +1245,37 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    #[test]
+    fn standalone_tun_config_preserves_vless_grpc_and_does_not_replace_running_config() -> Result<()> {
+        let link = "vless://00000000-0000-4000-8000-000000000001@example.org:443?type=grpc&serviceName=test&security=reality&fp=chrome&sni=example.org&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA#test";
+        let (raw, _) = crate::config::parser::normalize_subscription_content(link)?;
+        let mut params = sample_params();
+        params.force_tun = true;
+        params.physical_interface = Some("WLAN".into());
+        let (yaml, meta) = synthesize_runtime_yaml(Some(&raw), &params, false)?;
+        let cfg: Value = serde_yaml::from_str(&yaml)?;
+        assert_eq!(cfg["tun"]["device"], "WinGateTakeover");
+        assert_eq!(cfg["tun"]["enable"].as_bool(), Some(true));
+        assert_eq!(cfg["interface-name"], "WLAN");
+        assert_eq!(cfg["mode"], "rule");
+        assert_eq!(meta.scenes[0].selected, "test");
+        assert_eq!(cfg["proxies"][0]["grpc-opts"]["grpc-service-name"], "test");
+        assert_eq!(cfg["proxies"][0]["reality-opts"]["support-x25519mlkem768"].as_bool(), Some(true));
+        let core = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/mihomo.exe");
+        if cfg!(windows) && core.is_file() {
+            let dir = std::env::temp_dir().join(format!("wingate_candidate_{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir)?;
+            let live = dir.join("runtime.yaml");
+            std::fs::write(&live, "mixed-port: 10080")?;
+            let result = validate_runtime_candidate(&core, &dir, &yaml, None);
+            let preserved = std::fs::read_to_string(&live)?;
+            std::fs::remove_dir_all(dir)?;
+            result?;
+            assert_eq!(preserved, "mixed-port: 10080");
+        }
+        Ok(())
+    }
+
     fn sample_params() -> SynthesisParams {
         SynthesisParams {
             mixed_port: 7897,
@@ -1316,6 +1327,8 @@ proxies:
         let (yaml, meta) =
             synthesize_runtime_yaml(Some(raw_sub), &sample_params(), has_geosite).unwrap();
         assert_eq!(meta.nodes.len(), 2);
+        assert!(!yaml.contains("url-test"));
+        assert_eq!(meta.scenes[0].selected, "日本高速 01");
         assert!(yaml.contains("PROCESS-NAME,WeChat.exe,DIRECT"));
         assert!(yaml.contains("PROCESS-NAME,Weixin.exe,DIRECT"));
         assert!(yaml.contains("PROCESS-NAME,QQ.exe,DIRECT"));

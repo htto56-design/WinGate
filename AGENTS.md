@@ -21,6 +21,8 @@
 
 ## 从一个按钮追到 Windows
 
+首页「独立代理」从 [ForceTakeoverCard.tsx](src/components/ForceTakeoverCard.tsx) 进入 [state.rs](src-tauri/src/state.rs) 的 `start_takeover_locked`。该模式通过内置核心连接已导入节点，启动时同时检查控制接口和 `WinGateTakeover` 网卡。VLESS 分享链接的传输与 REALITY 参数在 [parser.rs](src-tauri/src/config/parser.rs) 解析。
+
 界面通常经 [Zustand 状态](src/stores/useAppStore.ts) 或直接经 [Tauri API](src/api/tauri.ts) 调用 Rust。[commands.rs](src-tauri/src/commands.rs) 实现命令，[lib.rs](src-tauri/src/lib.rs) 的 `generate_handler!` 注册命令并注册崩溃日志钩子。新增跨端字段时对照 [TypeScript 类型](src/types/index.ts) 和 [Rust 模型](src-tauri/src/models.rs)。
 
 ## 运行与验证

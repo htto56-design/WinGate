@@ -10,7 +10,7 @@ export function ForceTakeoverCard() {
   const ft = useAppStore((s) => s.forceTakeover);
   const telemetry = useAppStore((s) => s.telemetry);
   const directMode = useAppStore((s) => s.gateway.directMode);
-  const subCount = useAppStore((s) => s.subscriptions.length);
+  const navigate = useAppStore((s) => s.setNavTab);
   const activeSubName = useAppStore(
     (s) => s.subscriptions.find((sub) => sub.isActive)?.name || ""
   );
@@ -20,7 +20,7 @@ export function ForceTakeoverCard() {
   const refreshForceTakeover = useAppStore((s) => s.refreshForceTakeover);
 
   const [targetKind, setTargetKind] = useState<"app_groups" | "external_port" | "wingate_sub">(
-    ft.targetKind === "wingate_sub" && subCount > 0
+    ft.targetKind === "wingate_sub"
       ? "wingate_sub"
       : ft.targetKind === "external_port"
       ? "external_port"
@@ -35,14 +35,14 @@ export function ForceTakeoverCard() {
   }, [ft.targetPort]);
 
   useEffect(() => {
-    if (ft.targetKind === "wingate_sub" && subCount > 0) {
+    if (ft.targetKind === "wingate_sub") {
       setTargetKind("wingate_sub");
     } else if (ft.targetKind === "external_port") {
       setTargetKind("external_port");
     } else if (ft.targetKind === "app_groups") {
       setTargetKind("app_groups");
     }
-  }, [ft.targetKind, subCount]);
+  }, [ft.targetKind]);
 
   const grouped = targetKind === "app_groups";
   const usesPort = targetKind !== "wingate_sub";
@@ -52,7 +52,7 @@ export function ForceTakeoverCard() {
     ft.conflictAdapter ||
     telemetry.conflictTunName ||
     null;
-  const conflictBlocks = targetKind === "wingate_sub" && Boolean(ft.conflictAdapter);
+  const conflictBlocks = targetKind === "wingate_sub" && Boolean(conflictOwner);
   const parsedPort = Number(portInput);
   const invalidPort =
     usesPort && (!Number.isInteger(parsedPort) || parsedPort < 1024 || parsedPort > 65535);
@@ -118,6 +118,8 @@ export function ForceTakeoverCard() {
                   ? grouped
                     ? "WinGate 自建虚拟网卡按下列名单转发，其余走本地宽带。"
                     : "WinGate 正在代理电脑连接，点「关闭代理」恢复。"
+                  : !usesPort
+                  ? "WinGate 使用自己的虚拟网卡和已导入的节点，可以单独运行。"
                   : "关闭 v2rayN 的 TUN（保留端口）后，仍强制下列软件走代理。"}
               </p>
             </div>
@@ -125,7 +127,7 @@ export function ForceTakeoverCard() {
 
           <button
             type="button"
-            disabled={toggling || (!ft.enabled && (invalidPort || conflictBlocks || directMode))}
+            disabled={toggling || (!ft.enabled && (invalidPort || conflictBlocks || directMode || (!usesPort && !activeSubName)))}
             onClick={() => void handleToggle()}
             className={`shrink-0 h-[31px] px-3 rounded-pill text-[12px] font-medium inline-flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-60 ${
               ft.enabled
@@ -149,7 +151,7 @@ export function ForceTakeoverCard() {
                 ? "先关一键直连"
                 : grouped
                 ? "开启强制代理"
-                : "开启整机代理"}
+                : !usesPort ? "开启独立代理" : "开启整机代理"}
             </span>
           </button>
         </div>
@@ -163,7 +165,7 @@ export function ForceTakeoverCard() {
                 strokeWidth={1.75}
               />
               <span className="text-[11px] text-ink leading-snug">
-                <strong>{conflictOwner}</strong> 开启中；改用 WinGate 分流请先关原软件 TUN（保留 {portInput || "10808"} 端口）。
+                <strong>{conflictOwner}</strong> 开启中。{usesPort ? `使用外部端口分流时，请先关闭原软件 TUN，保留 ${portInput || "10808"} 端口。` : "开启独立代理前，请先关闭原软件 TUN，也可以直接退出原软件。"}
               </span>
             </div>
             <button
@@ -182,7 +184,7 @@ export function ForceTakeoverCard() {
           <div className="rounded-control bg-surface/85 border border-[var(--status-green)]/30 px-2.5 py-1.5 text-[11.5px] text-ink flex items-center justify-between gap-2 flex-wrap">
             <span className="font-medium">
               {wingateTunActive
-                ? `WinGateTakeover 网卡 · 转发至 127.0.0.1:${ft.targetPort}`
+                ? ft.targetKind === "wingate_sub" ? `WinGateTakeover 网卡 · 独立代理 · ${activeSubName || "当前线路"}` : `WinGateTakeover 网卡 · 转发至 127.0.0.1:${ft.targetPort}`
                 : ft.targetLabel}
             </span>
             <span className="text-ink-secondary">
@@ -197,10 +199,9 @@ export function ForceTakeoverCard() {
                   [
                     ["app_groups", "软件组分流"],
                     ["external_port", "整机代理"],
-                    ["wingate_sub", "订阅线路"],
+                    ["wingate_sub", "独立代理"],
                   ] as const
                 )
-                  .filter(([id]) => id !== "wingate_sub" || subCount > 0)
                   .map(([id, label]) => (
                     <button
                       type="button"
@@ -272,7 +273,11 @@ export function ForceTakeoverCard() {
 
             {targetKind === "wingate_sub" && (
               <div className="text-[11.5px] text-ink-secondary bg-sidebar px-3 py-1.5 rounded-control border border-hairline">
-                开启后将统一走订阅「{activeSubName || "当前订阅"}」的选定线路
+                {activeSubName ? `使用「${activeSubName}」的选定节点，直连名单仍走本地宽带。` : (
+                  <button type="button" className="text-[var(--accent)] underline" onClick={() => navigate("subscriptions")}>
+                    去「我的线路」导入节点
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -327,9 +332,9 @@ export function ForceTakeoverCard() {
         </div>
       </div>
 
-      {(grouped || (ft.enabled && ft.targetKind === "app_groups")) && (
+      {(ft.enabled ? ft.targetKind !== "external_port" : targetKind !== "external_port") && (
         <FamilyRoutes
-          active={ft.enabled && ft.targetKind === "app_groups"}
+          active={ft.enabled && wingateTunActive}
           disabled={toggling || directMode}
         />
       )}
